@@ -1,1 +1,162 @@
 # scanx_notification_service
+
+This service tells the sonographer in Google Chat when a patient's ultrasound images are due, and tracks that they were sent.
+It's one FastAPI service on Cloud Run (`scanx-notification-service`). The original design is in
+[scanx_notification_service-spec.md](scanx_notification_service-spec.md); the differences are listed below.
+
+```
+report_status.report_sent → true ──┐                                        ┌─ "Image Invoice Paid" card [View invoice]
+cc_image_invoices.status → paid ───┼─ triggers → notification_outbox ─ /tasks/outbox ─┤
+  (set by the Command Center       │                       (every minute)  └─ "Send Images to Patient" card [Images sent]
+   Stripe webhook, already live)   │
+"Images sent" link ─ /images/{id}/sent ─ marks the request sent once, replies "✅ marked as sent" in the card's thread
+Cloud Scheduler, hourly ─ /tasks/reminders ─ one thread reply if still pending 48 h after the card
+```
+
+Every message is posted through the space's existing incoming webhook (`GCHAT_WEBHOOK_IMAGE_INVOICE_SENT`). No Google Chat app is involved.
+
+## Buttons
+
+| Card | Button | What it does |
+|---|---|---|
+| Image Invoice Paid | **View invoice** | Opens the Stripe invoice (`cc_image_invoices.hosted_invoice_url`) |
+| Send Images to Patient | **Images sent** | Opens `/images/{id}/sent?t=<token>` in a new tab. The page records the click, posts "✅ Images marked as sent for … on …" in the card's thread, then tries to close itself. |
+| — | Report issue | Not built yet |
+
+How the Images sent link behaves:
+
+- **Each card has its own link.** It carries a random token stored in `image_delivery.action_token`, so links can't be guessed.
+- **Only the first click counts.** It sets `status = 'sent'` and `sent_at`, and posts the thread reply once. Later clicks change nothing and post nothing; the page says "already recorded".
+- **The button stays on the card.** A message posted through an incoming webhook can't be edited, so the thread reply is the record that it was done.
+- **Opening the page doesn't record anything by itself.** The page's script makes the request that records the click. Link scanners load pages but don't run scripts, so they can't mark images as sent.
+- **The tab may stay open.** Many browsers block a page from closing a tab it didn't open; the page then says "Recorded. You can close this tab."
+- **The click isn't tied to a person.** The link can't tell who opened it, so `sent_by` stays empty.
+- **If Chat rejects the reply, nothing is recorded.** The page shows an error, and clicking again retries.
+
+## Endpoints
+
+| Route | Caller | Verified by |
+|---|---|---|
+| `POST /tasks/outbox` | Cloud Scheduler, every minute | OIDC token: audience `SERVICE_URL`, email `SCHEDULER_SA_EMAIL` |
+| `POST /tasks/reminders` | Cloud Scheduler, hourly | same |
+| `GET /images/{id}/sent` | browser, from the card | nothing to check: the page only loads its script |
+| `POST /images/{id}/sent?t=…` | that page's script | the request's token |
+| `GET /healthz` | anyone | none |
+
+## Where this differs from the spec
+
+- **No Google Chat app.** Cards go through the incoming webhook, and "Images sent" is a link (described above). This means no "Report issue" dialog for now, the card can't be updated after posting, and the person who clicked isn't recorded.
+- **No Stripe webhook here.** The Command Center backend's existing webhook (`/webhooks/stripe`) sets `cc_image_invoices.status = 'paid'`, and the trigger picks that up.
+- **No slash command.** Cards come only from images bought at booking or a paid image invoice.
+- **Schema changes:**
+  - Appointment IDs are `varchar(64)`, as in `cc_image_invoices`.
+  - `notification_outbox.claimed_at` stops two overlapping runs from processing the same event.
+  - `image_delivery.card_snapshot` keeps the patient details for the thread replies.
+  - `image_delivery.action_token` holds each card's link token.
+- **No repeat cards.** Once images are marked sent for an appointment, no new card is posted for it.
+
+## Database
+
+Paste [migrations/001_image_notifications.sql](migrations/001_image_notifications.sql) into psql in Cloud Shell
+(`gcloud sql connect <instance> --user=<table owner> --database=scanx_app`). It runs in one transaction and is safe to run twice. If you already ran an earlier version, run it again; it adds `image_delivery.action_token`.
+
+## Configuration
+
+Secrets from Secret Manager, mounted under the same names:
+
+| Secret | Use |
+|---|---|
+| `DB_URL` | Postgres URL. Over the Cloud SQL socket: `postgresql://user:pass@/scanx_app?host=/cloudsql/<project>:<region>:<instance>`. A SQLAlchemy-style `postgresql+psycopg://…` URL works too. |
+| `ACUITY_USER_ID`, `ACUITY_API_KEY` | Acuity basic auth |
+| `GCHAT_WEBHOOK_IMAGE_INVOICE_SENT` | The space's incoming webhook. Every card and reply goes through it. |
+| `IMAGES_ADDON_ID` | Acuity add-on ID for images (`6728090`) |
+
+Plain environment variables (set by [deploy.sh](deploy.sh)):
+
+| Env var | Value | Notes |
+|---|---|---|
+| `SERVICE_URL` | `https://scanx-notification-service-794794356928.us-central1.run.app` | The base of the Images sent links, and the audience of Cloud Scheduler's tokens |
+| `SCHEDULER_SA_EMAIL` | `scheduler-invoker@vernal-maker-473121-k4.iam.gserviceaccount.com` | |
+| `REMINDER_HOURS` | `48` | One reminder per request |
+| `OUTBOX_BATCH_SIZE`, `OUTBOX_MAX_ATTEMPTS` | `20`, `5` | After the last attempt fails, an alert is posted in the space |
+
+## Deploy
+
+1. Service accounts (once):
+
+   ```bash
+   PROJECT=vernal-maker-473121-k4
+   SA=scanx-notification-service@$PROJECT.iam.gserviceaccount.com
+   gcloud iam service-accounts create scanx-notification-service --display-name="ScanX notification service (Cloud Run runtime)"
+   gcloud iam service-accounts create scheduler-invoker --display-name="Cloud Scheduler -> scanx-notification-service"
+   for S in DB_URL ACUITY_USER_ID ACUITY_API_KEY GCHAT_WEBHOOK_IMAGE_INVOICE_SENT IMAGES_ADDON_ID; do
+     gcloud secrets add-iam-policy-binding $S --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor
+   done
+   gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --role=roles/cloudsql.client
+   ```
+
+2. Deploy, the first time and every time after:
+
+   ```bash
+   bash deploy.sh
+   ```
+
+   The script checks your gcloud login and the project first. While it builds and deploys, it shows progress, and at the end it calls `/healthz`.
+
+3. Scheduler jobs (once):
+
+   ```bash
+   SERVICE_URL=https://scanx-notification-service-794794356928.us-central1.run.app
+   SCHED_SA=scheduler-invoker@vernal-maker-473121-k4.iam.gserviceaccount.com
+   gcloud scheduler jobs create http scanx-notif-outbox --location us-central1 \
+     --schedule "* * * * *" --http-method POST --uri "$SERVICE_URL/tasks/outbox" \
+     --oidc-service-account-email $SCHED_SA --oidc-token-audience "$SERVICE_URL"
+   gcloud scheduler jobs create http scanx-notif-reminders --location us-central1 \
+     --schedule "0 * * * *" --http-method POST --uri "$SERVICE_URL/tasks/reminders" \
+     --oidc-service-account-email $SCHED_SA --oidc-token-audience "$SERVICE_URL"
+   ```
+
+`--allow-unauthenticated` (in deploy.sh) is required because people's browsers open the Images sent links. Each endpoint except `/healthz` and the page itself checks its caller in code.
+
+## Checks: lint, tests, security
+
+[check.sh](check.sh) runs every check, or any one of them:
+
+```bash
+bash check.sh setup       # first time: create .venv and install the tools
+bash check.sh             # everything: lint, test, security; summary at the end
+bash check.sh lint        # ruff
+bash check.sh test        # pytest (database tests only if TEST_DATABASE_URL is set)
+bash check.sh security    # bandit + pip-audit + secrets scan
+bash check.sh bandit      # or audit, or secrets: one security check alone
+bash check.sh lint test   # several tasks at once
+```
+
+None of the checks change files. When you run several, a failure doesn't stop the rest. The script exits non-zero if anything failed.
+
+What the security checks do:
+
+- **bandit** looks for insecure code patterns in `app/`.
+- **pip-audit** looks up the packages in `requirements.txt` in the known-vulnerability databases. It needs internet and takes about a minute.
+- **The secrets scan** checks that `.env` isn't tracked by git, and that no project file contains:
+  - a Chat webhook URL with its key;
+  - a Google API key or service-account key;
+  - a Stripe key;
+  - a database URL with a password.
+
+  To exclude a line that holds a deliberate fake value, add a `secrets-scan: ignore` comment to it.
+
+## Tests
+
+**The database tests wipe the database they point at.** Use a throwaway one, never `scanx_app`. The tests never read your `.env`.
+
+What the database tests cover:
+
+- the triggers;
+- both cases (images bought at booking, invoice paid later);
+- no duplicate cards, even with several workers running at once;
+- the Images sent link: only one click counts, wrong tokens are refused, and a failed Chat post can be retried;
+- reminders;
+- retries and the failure alert.
+
+To run the app locally: copy `.env.example` to `.env`, then run `uvicorn app.main:app --reload`.

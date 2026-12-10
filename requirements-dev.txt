@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest==8.4.1
+respx==0.22.0
+ruff==0.12.4
+bandit==1.8.6
+pip-audit==2.9.0

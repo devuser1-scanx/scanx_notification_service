@@ -1,0 +1,10 @@
+# Files not uploaded by `gcloud run deploy --source .`
+.git
+.gitignore
+.gcloudignore
+.venv/
+.env
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+tests/
