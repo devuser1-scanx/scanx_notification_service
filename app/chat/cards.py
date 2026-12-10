@@ -94,7 +94,7 @@ def sonographer_card(*, delivery_id: int, snapshot: dict, images_sent_url: str) 
         {
             "cardId": f"send-images-{delivery_id}",
             "card": {
-                "header": {"title": "🩻 Send Images to Patient", "subtitle": snapshot.get("subtitle") or ""},
+                "header": {"title": "Send Images to Patient", "subtitle": snapshot.get("subtitle") or ""},
                 "sections": [_title_section("SEND IMAGES TO PATIENT"), {"widgets": widgets}],
             },
         }

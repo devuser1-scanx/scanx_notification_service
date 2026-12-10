@@ -97,7 +97,7 @@ def test_sonographer_card_has_one_link_button():
     url = "https://svc.example/images/7/sent?t=abc"
     card = cards.sonographer_card(delivery_id=7, snapshot=_snapshot(), images_sent_url=url)
     text = _card_text(card)
-    assert card[0]["card"]["header"] == {"title": "🩻 Send Images to Patient", "subtitle": "Images paid. Report sent."}
+    assert card[0]["card"]["header"] == {"title": "Send Images to Patient", "subtitle": "Images paid. Report sent."}
     title, fields = card[0]["card"]["sections"]
     assert "SEND IMAGES TO PATIENT" in title["widgets"][0]["textParagraph"]["text"]
     # one widget per row (spacing like the "Image Invoice Sent" card), then the button

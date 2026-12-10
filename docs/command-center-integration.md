@@ -22,7 +22,7 @@ Posted in the ScanX Google Chat space through the same incoming webhook as the "
 card (`GCHAT_WEBHOOK_IMAGE_INVOICE_SENT`), in the same visual style:
 
 ```
-🩻 Send Images to Patient
+Send Images to Patient
 Requested by <requested_by>            ← subtitle; automatic cards say "Images paid. Report sent."
 ──────────────────────────
 SEND IMAGES TO PATIENT                 (blue, bold)
