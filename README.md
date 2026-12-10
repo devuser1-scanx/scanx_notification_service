@@ -1,0 +1,1 @@
+# scanx_notification_service
