@@ -18,11 +18,11 @@ def _zone(tz_name: str | None) -> ZoneInfo:
 def exam_type(raw: str | None) -> str:
     """'Abdominal Ultrasound (Complete) + (Optional) Add ...' -> 'Abdominal Ultrasound (Complete)'."""
     text = (raw or "").split(" + (Optional)")[0].strip()
-    return text or "Unknown"
+    return text or "N/A"
 
 
 def patient_name(appt: dict) -> str:
-    return " ".join(p for p in (appt.get("firstName"), appt.get("lastName")) if p).strip() or "Unknown"
+    return " ".join(p for p in (appt.get("firstName"), appt.get("lastName")) if p).strip() or "N/A"
 
 
 def parse_acuity_datetime(value: str | None) -> datetime | None:
@@ -57,7 +57,7 @@ def short_datetime(value: datetime | None, tz_name: str | None) -> str:
     """12/10/2026 2:15 PM (style of the existing invoice cards)."""
     dt = _localize(value, tz_name)
     if dt is None:
-        return "—"
+        return "N/A"
     return f"{dt.month:02d}/{dt.day:02d}/{dt.year} {_hour_minute(dt)}"
 
 
@@ -65,7 +65,7 @@ def long_datetime(value: datetime | None, tz_name: str | None) -> str:
     """Dec 3, 2026, 3:45 PM (style of the sonographer card)."""
     dt = _localize(value, tz_name)
     if dt is None:
-        return "—"
+        return "N/A"
     return f"{dt.strftime('%b')} {dt.day}, {dt.year}, {_hour_minute(dt)}"
 
 

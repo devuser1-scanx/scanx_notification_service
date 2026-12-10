@@ -21,7 +21,7 @@ def test_exam_type_strips_optional_addon_text():
     raw = "Abdominal Ultrasound (Complete) + (Optional) Add patient-viewable ultrasound images (+$45)."
     assert formatting.exam_type(raw) == "Abdominal Ultrasound (Complete)"
     assert formatting.exam_type("Thyroid Ultrasound") == "Thyroid Ultrasound"
-    assert formatting.exam_type(None) == "Unknown"
+    assert formatting.exam_type(None) == "N/A"
 
 
 def test_acuity_datetime_shown_in_clinic_time_zone():
@@ -34,7 +34,7 @@ def test_acuity_datetime_shown_in_clinic_time_zone():
 def test_naive_timestamps_are_read_as_utc():
     naive = datetime(2026, 12, 10, 20, 15)  # report_status.report_sent_at has no time zone
     assert formatting.long_datetime(naive, "America/Chicago") == "Dec 10, 2026, 2:15 PM"
-    assert formatting.long_datetime(None, "America/Chicago") == "—"
+    assert formatting.long_datetime(None, "America/Chicago") == "N/A"
 
 
 def test_money():
@@ -97,19 +97,25 @@ def test_sonographer_card_has_one_link_button():
     url = "https://svc.example/images/7/sent?t=abc"
     card = cards.sonographer_card(delivery_id=7, snapshot=_snapshot(), images_sent_url=url)
     text = _card_text(card)
-    assert card[0]["card"]["header"] == {"title": "Send Images to Patient", "subtitle": "Images paid. Report sent."}
+    assert card[0]["card"]["header"] == {"title": "🩻 Send Images to Patient", "subtitle": "Images paid. Report sent."}
+    title, fields = card[0]["card"]["sections"]
+    assert "SEND IMAGES TO PATIENT" in title["widgets"][0]["textParagraph"]["text"]
+    # one widget per row (spacing like the "Image Invoice Sent" card), then the button
+    rows = [w["textParagraph"]["text"] for w in fields["widgets"][:-1]]
+    assert rows[0] == "<b>Patient:</b> Test_notify_1 TEST" and len(rows) == 7
     for expected in ("Test_notify_1 TEST", "1818852805", "Dec 10, 2026, 2:15 PM", "Dallas Location",
                      "Abdominal Ultrasound (Complete)", "patient@example.com", "sent Dec 10, 2026, 3:00 PM"):
         assert expected in text
-    buttons = card[0]["card"]["sections"][1]["widgets"][0]["buttonList"]["buttons"]
-    assert buttons == [{"text": "Images sent", "onClick": {"openLink": {"url": url}}, "type": "FILLED"}]
+    buttons = fields["widgets"][-1]["buttonList"]["buttons"]
+    assert buttons == [{"text": "Images sent", "onClick": {"openLink": {"url": url}}}]
     # removed on purpose (spec §6.3); Report issue comes later
     assert "Sonographer" not in text and "$45" not in text and "Report issue" not in text
 
 
-def test_sent_text():
-    assert cards.sent_text(patient="A B", appointment_id="1", when="Dec 10, 2026, 3:10 PM") == (
-        "✅ Images marked as sent for *A B* (Appt 1) on Dec 10, 2026, 3:10 PM."
+def test_feedback_texts():
+    assert cards.sent_text(patient="A B", appointment_id="1") == "✅ The images for *A B* (Appt 1) are marked as sent."
+    assert cards.already_sent_text(patient="A B", appointment_id="1") == (
+        "❌ The images for *A B* (Appt 1) are already marked as sent."
     )
 
 
@@ -117,7 +123,7 @@ def test_sonographer_card_email_fallbacks():
     assert _snapshot(email="")["email"] == "invoice@example.com"
     snap = cards.build_snapshot(appt=make_appt("1", email=""), appointment_id="1", fallback_email=None,
                                 report_sent=False, report_sent_at=None)
-    assert snap["email"] == "Not on file"
+    assert snap["email"] == "Not provided"
     assert snap["report"] == "not sent yet"
     assert snap["subtitle"] == "Images paid."
 
@@ -128,8 +134,10 @@ def test_invoice_paid_card():
                "hosted_invoice_url": "https://invoice.stripe.com/i/abc"}
     card = cards.invoice_paid_card(appt=make_appt("1823748533"), invoice=invoice)
     text = _card_text(card)
-    assert card[0]["card"]["header"] == {"title": "Image Invoice Paid", "subtitle": "Find payment details below"}
-    assert card[0]["card"]["sections"][0]["header"] == "IMAGE INVOICE PAID"
+    assert card[0]["card"]["header"] == {"title": "🧾 Image Invoice Paid", "subtitle": "Find payment details below"}
+    title, fields = card[0]["card"]["sections"]
+    assert title["widgets"][0]["textParagraph"]["text"] == '<b><font color="#1a73e8">IMAGE INVOICE PAID</font></b>'
+    assert len(fields["widgets"]) == 13  # 12 rows + View invoice
     for expected in ("$45.00 USD", "12/09/2026 12:00 PM", "12/10/2026 12:30 PM", "12/10/2026 2:15 PM",
                      "Ultrasound Exam Images", "Paid", "Dallas Location"):
         assert expected in text
@@ -195,3 +203,47 @@ def test_db_url_accepts_sqlalchemy_style():
     expected = "postgresql://u:p%40ss@/scanx_app?host=/cloudsql/proj:us-central1:inst"  # secrets-scan: ignore (fake)
     assert Settings(db_url=url).psycopg_url == expected
     assert Settings(db_url="postgresql://u@h/db").psycopg_url == "postgresql://u@h/db"
+
+
+# --- POST /requests/images: access control -------------------------------------------------------
+
+
+def test_request_endpoint_requires_allowed_caller(monkeypatch):
+    from app.main import app
+
+    client = TestClient(app)
+    body = {"appointment_id": "1823748533"}
+    monkeypatch.setenv("REQUEST_CALLER_EMAILS", "")
+    assert client.post("/requests/images", json=body, headers={"Authorization": "Bearer x"}).status_code == 503
+
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("REQUEST_CALLER_EMAILS", "cc@p.iam.gserviceaccount.com")
+    assert client.post("/requests/images", json=body).status_code == 401
+    assert client.post("/requests/images", json=body, headers={"Authorization": "Bearer x.y.z"}).status_code == 401
+
+
+def test_request_endpoint_rejects_caller_not_on_list(monkeypatch):
+    from app import auth
+    from app.main import app
+
+    monkeypatch.setenv("REQUEST_CALLER_EMAILS", "cc@p.iam.gserviceaccount.com")
+    monkeypatch.setattr(auth.id_token, "verify_oauth2_token",
+                        lambda *a, **k: {"email": "someone@else.com", "email_verified": True})
+    resp = TestClient(app).post("/requests/images", json={"appointment_id": "1"}, headers={"Authorization": "Bearer t"})
+    assert resp.status_code == 403
+
+
+def test_request_endpoint_validates_body(monkeypatch):
+    from app.auth import verify_request_caller
+    from app.main import app
+
+    app.dependency_overrides[verify_request_caller] = lambda: None
+    try:
+        client = TestClient(app)
+        assert client.post("/requests/images", json={"appointment_id": "abc"}).status_code == 422
+        assert client.post("/requests/images", json={}).status_code == 422
+        assert client.post("/requests/images", json={"appointment_id": "1", "requested_by": "x" * 101}).status_code == 422
+    finally:
+        app.dependency_overrides.clear()

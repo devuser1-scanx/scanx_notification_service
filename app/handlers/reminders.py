@@ -1,4 +1,4 @@
-"""/tasks/reminders (spec §5.6): one reply in the card's thread after REMINDER_HOURS."""
+"""/tasks/reminders (spec §5.6): one reminder in the space after REMINDER_HOURS (not a thread reply)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,6 @@ def send_reminders() -> dict[str, int]:
                     appointment_id=str(row["appointment_id"]),
                     hours=hours,
                 ),
-                thread_key=cards.thread_key(row["id"]),
             )
             summary["sent"] += 1
             log.info("Reminder sent", extra=log_fields(appointment_id=row["appointment_id"], delivery_id=row["id"]))

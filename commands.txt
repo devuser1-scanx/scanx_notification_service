@@ -1,0 +1,13 @@
+# Commands to run the security checks, test cases and linting complete and individual
+
+bash check.sh             # everything: lint, test, security, then a summary
+bash check.sh lint        # ruff
+bash check.sh test        # pytest
+bash check.sh security    # bandit + pip-audit + secrets scan
+bash check.sh bandit      # or: audit, secrets (one security check alone)
+bash check.sh lint test   # any combination
+bash check.sh setup       # first time / after requirements change: creates .venv, installs tools
+
+
+# Deployment Commands
+bash deploy.sh  --> requires gcloud auth login

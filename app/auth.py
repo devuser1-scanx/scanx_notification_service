@@ -1,4 +1,5 @@
-"""Caller verification for /tasks/*: Cloud Scheduler OIDC tokens."""
+"""Caller verification with Google-signed OIDC ID tokens (audience = SERVICE_URL):
+Cloud Scheduler on /tasks/*, Command Center on /requests/images."""
 
 from __future__ import annotations
 
@@ -37,3 +38,27 @@ def verify_scheduler(request: Request) -> None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token") from exc
     if claims.get("email") != s.scheduler_sa_email or not claims.get("email_verified"):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Unexpected caller")
+
+
+def _verified_email(request: Request) -> str:
+    s = get_settings()
+    token = _bearer(request)
+    try:
+        claims = id_token.verify_oauth2_token(token, _google_request, audience=s.service_url)
+    except ValueError as exc:
+        log.warning(f"Rejected ID token: {exc}")
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token") from exc
+    if not claims.get("email_verified"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Unverified caller")
+    return str(claims.get("email", "")).lower()
+
+
+def verify_request_caller(request: Request) -> None:
+    """ID token from one of REQUEST_CALLER_EMAILS (e.g. Command Center's runtime service account)."""
+    s = get_settings()
+    if s.dev_skip_auth:
+        return
+    if not s.service_url or not s.request_caller_list:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Request auth is not configured")
+    if _verified_email(request) not in s.request_caller_list:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Caller not allowed")

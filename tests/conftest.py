@@ -64,7 +64,7 @@ class FakeChat:
         return {"name": f"spaces/TEST/messages/m{n}", "thread": {"name": thread}}
 
     def cards_titled(self, title: str) -> list[dict]:
-        return [m for m in self.created if m["cards_v2"] and m["cards_v2"][0]["card"]["header"]["title"] == title]
+        return [m for m in self.created if m["cards_v2"] and m["cards_v2"][0]["card"]["header"]["title"].endswith(title)]
 
     def texts(self) -> list[str]:
         return [m["text"] for m in self.created if m["text"]]

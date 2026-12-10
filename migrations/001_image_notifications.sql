@@ -6,7 +6,8 @@
 --   * appointment_id columns are varchar(64), the same as cc_image_invoices.appointment_id.
 --   * notification_outbox.claimed_at: stops two overlapping /tasks/outbox runs from processing the same event.
 --   * image_delivery: no foreign key to appointment (nothing reads it through one); no
---     assigned_sonographer or requested_by columns and no 'manual' source (no slash command);
+--     assigned_sonographer column; source 'manual' + requested_by are for cards requested from
+--     Command Center (POST /requests/images);
 --     card_snapshot keeps what the card shows; action_token is the secret in the card's
 --     "Images sent" link (cards are posted through an incoming webhook, so buttons are links).
 --   * No unique index on cc_image_invoices.stripe_invoice_id: this service has no Stripe webhook.
@@ -95,7 +96,8 @@ FOR EACH ROW EXECUTE FUNCTION notify_image_invoice_paid();
 CREATE TABLE IF NOT EXISTS image_delivery (
   id                 bigserial PRIMARY KEY,
   appointment_id     varchar(64) NOT NULL,
-  source             text NOT NULL CHECK (source IN ('booking_addon', 'invoice')),
+  source             text NOT NULL CHECK (source IN ('booking_addon', 'invoice', 'manual')),
+  requested_by       text,         -- who asked, for source = 'manual' (Command Center user)
   image_invoice_id   bigint REFERENCES cc_image_invoices(id),
   status             text NOT NULL DEFAULT 'pending'
                        CHECK (status IN ('pending', 'sent', 'issue')),
@@ -125,6 +127,10 @@ CREATE TABLE IF NOT EXISTS image_delivery (
 -- At most one open request per appointment (prevents duplicate cards)
 -- For a table created by an earlier version of this file
 ALTER TABLE image_delivery ADD COLUMN IF NOT EXISTS action_token text;
+ALTER TABLE image_delivery ADD COLUMN IF NOT EXISTS requested_by text;
+ALTER TABLE image_delivery DROP CONSTRAINT IF EXISTS image_delivery_source_check;
+ALTER TABLE image_delivery ADD CONSTRAINT image_delivery_source_check
+  CHECK (source IN ('booking_addon', 'invoice', 'manual'));
 
 CREATE UNIQUE INDEX IF NOT EXISTS image_delivery_one_pending
   ON image_delivery (appointment_id) WHERE status = 'pending';

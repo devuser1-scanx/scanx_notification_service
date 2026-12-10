@@ -83,8 +83,8 @@ def test_case1_addon_paid_posts_card_once(db, chat, acuity_fake):
     row = db("SELECT * FROM image_delivery")[0]
     assert row["status"] == "pending" and row["source"] == "booking_addon"
     assert row["gchat_message_name"] == "spaces/TEST/messages/m1"
-    assert row["gchat_thread_name"] == f"spaces/TEST/threads/image-delivery-{row['id']}"
-    assert chat.created[0]["thread_key"] == f"image-delivery-{row['id']}"
+    assert row["gchat_thread_name"] == "spaces/TEST/threads/t1"
+    assert chat.created[0]["thread_key"] is None
     assert row["card_snapshot"]["patient"] == "Test_notify_1 TEST"
     assert len(row["action_token"]) >= 30
     card_json = json.dumps(chat.created[0]["cards_v2"])
@@ -143,7 +143,7 @@ def test_case2_invoice_paid_after_report(db, chat, acuity_fake):
     assert len(chat.cards_titled("Image Invoice Paid")) == 1
     assert len(chat.cards_titled("Send Images to Patient")) == 1
     # invoice card first, then the sonographer card
-    assert chat.created[0]["cards_v2"][0]["card"]["header"]["title"] == "Image Invoice Paid"
+    assert chat.created[0]["cards_v2"][0]["card"]["header"]["title"] == "🧾 Image Invoice Paid"
     row = db("SELECT * FROM image_delivery")[0]
     assert row["source"] == "invoice" and row["image_invoice_id"] == inv
     assert db("SELECT paid_notified_at FROM cc_image_invoices")[0]["paid_notified_at"] is not None
@@ -233,13 +233,16 @@ def test_images_sent_click_counts_once(db, chat, acuity_fake):
     assert resp.status_code == 200 and resp.json() == {"status": "recorded"}
     row = db("SELECT * FROM image_delivery")[0]
     assert row["status"] == "sent" and row["sent_at"] is not None and row["sent_by"] is None
-    reply = chat.created[-1]
-    assert reply["thread_key"] == f"image-delivery-{delivery_id}"
-    assert reply["text"].startswith("✅ Images marked as sent for *Test_notify_1 TEST* (Appt 1823748533) on ")
+    ok_line = chat.created[-1]
+    assert ok_line["thread_key"] is None  # in the space itself, not as a reply to the card
+    assert ok_line["text"] == "✅ The images for *Test_notify_1 TEST* (Appt 1823748533) are marked as sent."
 
-    again = _click_images_sent(db, delivery_id)
-    assert again.status_code == 200 and again.json() == {"status": "already_recorded"}
-    assert len(chat.texts()) == 1  # no second message
+    for _ in range(2):  # every later click: a ❌ line, nothing changes
+        again = _click_images_sent(db, delivery_id)
+        assert again.status_code == 200 and again.json() == {"status": "already_recorded"}
+    assert chat.texts()[1:] == ["❌ The images for *Test_notify_1 TEST* (Appt 1823748533) are already marked as sent."] * 2
+    assert all(m["thread_key"] is None for m in chat.created[1:])
+    assert db("SELECT sent_at FROM image_delivery")[0]["sent_at"] == row["sent_at"]
 
 
 def test_images_sent_bad_links(db, chat, acuity_fake):
@@ -271,7 +274,7 @@ def test_double_click_posts_one_message(db, chat, acuity_fake):
     for t in threads:
         t.join()
     assert sorted(results) == ["already_recorded", "already_recorded", "recorded"]
-    assert len(chat.texts()) == 1
+    assert [t[0] for t in chat.texts()] == ["✅", "❌", "❌"]  # ✅ always first
 
 
 # --- 9. reminders -------------------------------------------------------------------------------------------------
@@ -284,7 +287,7 @@ def test_reminder_once_after_48h(db, chat, acuity_fake):
     db("UPDATE image_delivery SET card_posted_at = now() - interval '49 hours'")
     assert send_reminders() == {"due": 1, "sent": 1, "failed": 0}
     reply = chat.created[-1]
-    assert reply["thread_key"] == f"image-delivery-{db('SELECT id FROM image_delivery')[0]['id']}"
+    assert reply["thread_key"] is None  # in the space itself, not as a reply to the card
     assert "Test_notify_1 TEST" in reply["text"] and "48 hours" in reply["text"]
 
     assert send_reminders()["due"] == 0  # one reminder only
@@ -337,3 +340,78 @@ def test_chat_failure_leaves_no_half_posted_card(db, chat, acuity_fake):
     assert process_outbox()["processed"] == 1
     assert len(chat.cards_titled("Send Images to Patient")) == 1
     assert db("SELECT card_posted_at FROM image_delivery")[0]["card_posted_at"] is not None
+
+
+# --- POST /requests/images (Command Center) -------------------------------------------------------------------
+
+
+def _cc_request(appointment_id, requested_by="Bhavin ScanX"):
+    from app.auth import verify_request_caller
+
+    app.dependency_overrides[verify_request_caller] = lambda: None
+    try:
+        return TestClient(app).post("/requests/images", json={"appointment_id": appointment_id, "requested_by": requested_by})
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cc_request_posts_card_regardless_of_report_and_payment(db, chat, acuity_fake):
+    acuity_fake.appointments[APPT] = make_appt(APPT, addon=False, paid="no")  # no add-on, no invoice, no report
+
+    resp = _cc_request(APPT)
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == "posted" and body["patient"] == "Test_notify_1 TEST" and body["card_posted_at"]
+    row = db("SELECT * FROM image_delivery")[0]
+    assert body["delivery_id"] == row["id"]
+    assert row["source"] == "manual" and row["requested_by"] == "Bhavin ScanX" and row["status"] == "pending"
+    card = chat.cards_titled("Send Images to Patient")[0]["cards_v2"]
+    assert card[0]["card"]["header"]["subtitle"] == "Requested by Bhavin ScanX"
+    assert "not sent yet" in json.dumps(card)
+
+    again = _cc_request(APPT)
+    assert again.status_code == 200 and again.json()["status"] == "already_open"
+    assert again.json()["delivery_id"] == row["id"]
+    assert len(chat.cards_titled("Send Images to Patient")) == 1
+
+    # The button works the same on a Command Center card
+    assert _click_images_sent(db, row["id"]).json() == {"status": "recorded"}
+
+
+def test_cc_request_after_images_sent_opens_new_card(db, chat, acuity_fake):
+    delivery_id = _posted_delivery(db, acuity_fake)  # automatic card
+    _click_images_sent(db, delivery_id)
+    resp = _cc_request(APPT)
+    assert resp.status_code == 201 and resp.json()["delivery_id"] != delivery_id
+    assert len(chat.cards_titled("Send Images to Patient")) == 2
+
+
+def test_cc_request_reuses_open_automatic_card(db, chat, acuity_fake):
+    delivery_id = _posted_delivery(db, acuity_fake)
+    resp = _cc_request(APPT)
+    assert resp.status_code == 200 and resp.json() == {**resp.json(), "status": "already_open", "delivery_id": delivery_id}
+    assert len(chat.cards_titled("Send Images to Patient")) == 1
+
+
+def test_automatic_event_after_cc_card_posts_nothing_new(db, chat, acuity_fake):
+    acuity_fake.appointments[APPT] = make_appt(APPT)
+    _cc_request(APPT)
+    add_appointment(db, APPT, report_sent=True)
+    process_outbox()
+    assert len(chat.cards_titled("Send Images to Patient")) == 1
+
+
+def test_cc_request_errors(db, chat, acuity_fake):
+    assert _cc_request("999").status_code == 404
+    acuity_fake.appointments["5"] = make_appt("5", canceled=True)
+    assert _cc_request("5").status_code == 409
+
+    acuity_fake.appointments["6"] = make_appt("6")
+    chat.fail = True
+    assert _cc_request("6").status_code == 502
+    chat.fail = False
+    assert _cc_request("6").status_code == 201  # retry posts the card for the row left open
+
+    acuity_fake.error = AcuityError("down")
+    assert _cc_request("7").status_code == 503
+    assert len(chat.cards_titled("Send Images to Patient")) == 1

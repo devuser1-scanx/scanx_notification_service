@@ -23,13 +23,16 @@ class Settings(BaseSettings):
     acuity_base_url: str = "https://acuityscheduling.com/api/v1"
     images_addon_id: int = 6728090
 
-    # Google Chat incoming webhook (secret). Every card, thread reply and alert is posted through it.
+    # Google Chat incoming webhook (secret). Every card, message and alert is posted through it.
     gchat_webhook_image_invoice_sent: str = ""
 
     # This service's own Cloud Run URL: the audience of Cloud Scheduler's tokens, and the base
     # of the "Images sent" links on the cards.
     service_url: str = ""
     scheduler_sa_email: str = ""
+    # Service accounts allowed to call POST /requests/images (comma-separated), e.g. the
+    # Command Center's Cloud Run runtime service account. Empty = the endpoint refuses everyone.
+    request_caller_emails: str = ""
 
     # Behaviour
     reminder_hours: int = 48
@@ -38,6 +41,10 @@ class Settings(BaseSettings):
 
     # Local development only: skip caller verification on /tasks/*. Never set in Cloud Run.
     dev_skip_auth: bool = False
+
+    @property
+    def request_caller_list(self) -> set[str]:
+        return {e.strip().lower() for e in self.request_caller_emails.split(",") if e.strip()}
 
     @property
     def psycopg_url(self) -> str:

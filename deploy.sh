@@ -22,6 +22,14 @@ SCHED_SA="scheduler-invoker@${PROJECT_ID}.iam.gserviceaccount.com"
 # of the "Images sent" links on the cards.
 SERVICE_URL="https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app"
 
+# Service account(s) allowed to call POST /requests/images: Command Center's Cloud Run runtime
+# service account (comma-separated if more than one, e.g. staging and production). Find it with:
+#   gcloud run services describe scanx-command-center-staging --region us-central1 \
+#     --format='value(spec.template.spec.serviceAccountName)'
+# (empty output = the default compute account, 794794356928-compute@developer.gserviceaccount.com)
+# Set to "" to keep POST /requests/images switched off.
+REQUEST_CALLER_EMAILS="${REQUEST_CALLER_EMAILS-794794356928-compute@developer.gserviceaccount.com}"
+
 # --- helpers ---------------------------------------------------------------------------------
 
 LOG_DIR="$(mktemp -d)"
@@ -92,6 +100,11 @@ if [[ "$PROJECT_ID" == "<"* || "$INSTANCE" == *"<"* ]]; then
   echo "Set PROJECT_ID and INSTANCE at the top of deploy.sh (or export them) first." >&2
   exit 1
 fi
+if [[ "$REQUEST_CALLER_EMAILS" == *"<"* ]]; then
+  echo "Set REQUEST_CALLER_EMAILS at the top of deploy.sh (Command Center's service account)," >&2
+  echo "or set it to \"\" to keep POST /requests/images switched off." >&2
+  exit 1
+fi
 if ! command -v gcloud >/dev/null 2>&1; then
   echo "gcloud is not installed or not on PATH." >&2
   exit 1
@@ -155,7 +168,7 @@ run_step "Building and deploying ${SERVICE}" \
     --cpu 1 \
     --timeout 300 \
     --set-secrets "DB_URL=DB_URL:latest,ACUITY_USER_ID=ACUITY_USER_ID:latest,ACUITY_API_KEY=ACUITY_API_KEY:latest,GCHAT_WEBHOOK_IMAGE_INVOICE_SENT=GCHAT_WEBHOOK_IMAGE_INVOICE_SENT:latest,IMAGES_ADDON_ID=IMAGES_ADDON_ID:latest" \
-    --set-env-vars "^|^SERVICE_URL=${SERVICE_URL}|SCHEDULER_SA_EMAIL=${SCHED_SA}|REMINDER_HOURS=48"
+    --set-env-vars "^|^SERVICE_URL=${SERVICE_URL}|SCHEDULER_SA_EMAIL=${SCHED_SA}|REQUEST_CALLER_EMAILS=${REQUEST_CALLER_EMAILS}|REMINDER_HOURS=48"
 
 # --- 4. check ----------------------------------------------------------------------------------
 

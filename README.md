@@ -9,8 +9,8 @@ report_status.report_sent → true ──┐                                    
 cc_image_invoices.status → paid ───┼─ triggers → notification_outbox ─ /tasks/outbox ─┤
   (set by the Command Center       │                       (every minute)  └─ "Send Images to Patient" card [Images sent]
    Stripe webhook, already live)   │
-"Images sent" link ─ /images/{id}/sent ─ marks the request sent once, replies "✅ marked as sent" in the card's thread
-Cloud Scheduler, hourly ─ /tasks/reminders ─ one thread reply if still pending 48 h after the card
+"Images sent" link ─ /images/{id}/sent ─ first click: ✅ marked as sent; later clicks: ❌ already marked (in the space)
+Cloud Scheduler, hourly ─ /tasks/reminders ─ one ⏰ reminder in the space if still pending 48 h after the card
 ```
 
 Every message is posted through the space's existing incoming webhook (`GCHAT_WEBHOOK_IMAGE_INVOICE_SENT`). No Google Chat app is involved.
@@ -20,18 +20,20 @@ Every message is posted through the space's existing incoming webhook (`GCHAT_WE
 | Card | Button | What it does |
 |---|---|---|
 | Image Invoice Paid | **View invoice** | Opens the Stripe invoice (`cc_image_invoices.hosted_invoice_url`) |
-| Send Images to Patient | **Images sent** | Opens `/images/{id}/sent?t=<token>` in a new tab. The page records the click, posts "✅ Images marked as sent for … on …" in the card's thread, then tries to close itself. |
+| Send Images to Patient | **Images sent** | Records the click and posts feedback in the space, like the check-in card's "Admit patient" button |
 | — | Report issue | Not built yet |
 
-How the Images sent link behaves:
+How the Images sent button behaves:
 
-- **Each card has its own link.** It carries a random token stored in `image_delivery.action_token`, so links can't be guessed.
-- **Only the first click counts.** It sets `status = 'sent'` and `sent_at`, and posts the thread reply once. Later clicks change nothing and post nothing; the page says "already recorded".
-- **The button stays on the card.** A message posted through an incoming webhook can't be edited, so the thread reply is the record that it was done.
-- **Opening the page doesn't record anything by itself.** The page's script makes the request that records the click. Link scanners load pages but don't run scripts, so they can't mark images as sent.
-- **The tab may stay open.** Many browsers block a page from closing a tab it didn't open; the page then says "Recorded. You can close this tab."
-- **The click isn't tied to a person.** The link can't tell who opened it, so `sent_by` stays empty.
-- **If Chat rejects the reply, nothing is recorded.** The page shows an error, and clicking again retries.
+- **First click:** sets `status = 'sent'` and `sent_at`, and posts "✅ The images for … (Appt …) are marked as sent." in the space. It goes in the main chat, not as a reply to the card.
+- **Every later click:** posts "❌ The images for … (Appt …) are already marked as sent." and changes nothing.
+- **A tab opens for a moment.** A link button always opens one, as "Admit patient" does. The page is nearly empty and tries to close itself; if the browser won't allow that, it shows one line saying the update is in the Chat space.
+- **Each card has its own link.** It carries a random token (`image_delivery.action_token`), so links can't be guessed.
+- **Link scanners can't trigger it.** The page's script records the click, and scanners don't run scripts.
+- **The button stays on the card.** Messages posted through a webhook can't be edited.
+- **The click isn't tied to a person**, so `sent_by` stays empty.
+- **If Chat rejects the ✅ line, nothing is recorded.** The tab says so, and clicking again retries.
+- **The 48-hour reminder also goes in the main chat**, not as a reply. It names the patient and appointment so it can be matched to its card.
 
 ## Endpoints
 
@@ -41,6 +43,7 @@ How the Images sent link behaves:
 | `POST /tasks/reminders` | Cloud Scheduler, hourly | same |
 | `GET /images/{id}/sent` | browser, from the card | nothing to check: the page only loads its script |
 | `POST /images/{id}/sent?t=…` | that page's script | the request's token |
+| `POST /requests/images` | Command Center: post the card for an appointment, whatever its report or payment status | ID token from one of `REQUEST_CALLER_EMAILS` (audience `SERVICE_URL`). See [docs/command-center-integration.md](docs/command-center-integration.md). |
 | `GET /healthz` | anyone | none |
 
 ## Where this differs from the spec
@@ -51,7 +54,7 @@ How the Images sent link behaves:
 - **Schema changes:**
   - Appointment IDs are `varchar(64)`, as in `cc_image_invoices`.
   - `notification_outbox.claimed_at` stops two overlapping runs from processing the same event.
-  - `image_delivery.card_snapshot` keeps the patient details for the thread replies.
+  - `image_delivery.card_snapshot` keeps the patient details for the ✅, ❌ and ⏰ messages.
   - `image_delivery.action_token` holds each card's link token.
 - **No repeat cards.** Once images are marked sent for an appointment, no new card is posted for it.
 
@@ -77,6 +80,7 @@ Plain environment variables (set by [deploy.sh](deploy.sh)):
 |---|---|---|
 | `SERVICE_URL` | `https://scanx-notification-service-794794356928.us-central1.run.app` | The base of the Images sent links, and the audience of Cloud Scheduler's tokens |
 | `SCHEDULER_SA_EMAIL` | `scheduler-invoker@vernal-maker-473121-k4.iam.gserviceaccount.com` | |
+| `REQUEST_CALLER_EMAILS` | Command Center's runtime service account | Who may call `POST /requests/images`. Empty = endpoint off. |
 | `REMINDER_HOURS` | `48` | One reminder per request |
 | `OUTBOX_BATCH_SIZE`, `OUTBOX_MAX_ATTEMPTS` | `20`, `5` | After the last attempt fails, an alert is posted in the space |
 

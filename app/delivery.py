@@ -11,7 +11,6 @@ from typing import Any
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
-from app import formatting
 from app.chat import cards, client
 from app.config import get_settings
 from app.db import transaction
@@ -96,17 +95,18 @@ def ensure_pending_delivery(
     appointment_id: str,
     source: str,
     image_invoice_id: int | None,
+    requested_by: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """The open (pending) request for the appointment, inserting one if there is none.
     Returns (row, created)."""
     row = conn.execute(
         """
-        INSERT INTO image_delivery (appointment_id, source, image_invoice_id)
-        VALUES (%s, %s, %s)
+        INSERT INTO image_delivery (appointment_id, source, image_invoice_id, requested_by)
+        VALUES (%s, %s, %s, %s)
         ON CONFLICT (appointment_id) WHERE status = 'pending' DO NOTHING
         RETURNING *
         """,
-        (appointment_id, source, image_invoice_id),
+        (appointment_id, source, image_invoice_id, requested_by),
     ).fetchone()
     if row:
         return row, True
@@ -116,7 +116,7 @@ def ensure_pending_delivery(
     ).fetchone()
     if row is None:
         # The pending row was closed between the two statements; try once more.
-        return ensure_pending_delivery(conn, appointment_id, source, image_invoice_id)
+        return ensure_pending_delivery(conn, appointment_id, source, image_invoice_id, requested_by)
     return row, False
 
 
@@ -135,13 +135,14 @@ def post_card_if_needed(delivery_id: int, appt: dict | None) -> bool:
             fallback_email=_invoice_email(conn, row["appointment_id"]),
             report_sent=report_sent,
             report_sent_at=report_sent_at,
+            source=row["source"],
+            requested_by=row["requested_by"],
         )
         token = secrets.token_urlsafe(24)
         message = client.create_message(
             cards_v2=cards.sonographer_card(
                 delivery_id=delivery_id, snapshot=snapshot, images_sent_url=images_sent_url(delivery_id, token)
             ),
-            thread_key=cards.thread_key(delivery_id),
         )
 
         conn.execute(
@@ -166,40 +167,47 @@ def request_images(
     source: str,
     image_invoice_id: int | None,
     appt: dict | None,
+    requested_by: str | None = None,
 ) -> RequestResult:
     """Opens (or reuses) the pending request for the appointment and makes sure its card is posted.
-    Does nothing once images were sent or an issue was reported for the appointment."""
+
+    Automatic sources (booking_addon, invoice) do nothing once images were marked sent for the
+    appointment. A manual request (from Command Center) may open a new one anyway: staff are
+    deliberately asking again."""
     with transaction() as conn:
-        if closed_delivery_exists(conn, appointment_id):
+        if source != "manual" and closed_delivery_exists(conn, appointment_id):
             return RequestResult(delivery=None, skipped_reason="already_closed")
-        delivery, created = ensure_pending_delivery(conn, appointment_id, source, image_invoice_id)
+        delivery, created = ensure_pending_delivery(conn, appointment_id, source, image_invoice_id, requested_by)
 
     posted = post_card_if_needed(delivery["id"], appt)
     return RequestResult(delivery=delivery, created=created, card_posted=posted)
 
 
 def mark_sent_from_link(delivery_id: int, token: str) -> str:
-    """The "Images sent" link was clicked. Only the first valid click counts: it marks the row
-    sent and posts the confirmation in the card's thread. Returns recorded / already_recorded /
-    invalid. The row stays locked while the confirmation is posted, so a double click can't
-    post it twice; if posting fails nothing is recorded and the click can be retried."""
+    """The "Images sent" link was clicked. Same feedback as the check-in card's buttons: the
+    first valid click marks the row sent and posts a ✅ line in the space (not in the card's
+    thread); every later click posts a ❌ "already marked" line and changes nothing.
+    Returns recorded / already_recorded / invalid.
+
+    The row stays locked while the ✅ line is posted, so a double click gives one ✅ and one ❌;
+    if posting the ✅ fails nothing is recorded and the click can be retried."""
     with transaction() as conn:
         row = conn.execute("SELECT * FROM image_delivery WHERE id = %s FOR UPDATE", (delivery_id,)).fetchone()
         if row is None or not row["action_token"] or not hmac.compare_digest(row["action_token"], token):
             return "invalid"
+        snap = row["card_snapshot"] or {}
+        patient = snap.get("patient") or "the patient"
+        appointment_id = str(row["appointment_id"])
+
         if row["status"] != "pending":
+            try:
+                client.create_message(text=cards.already_sent_text(patient=patient, appointment_id=appointment_id))
+            except client.ChatError:
+                log.exception("Could not post the 'already marked' line", extra=log_fields(delivery_id=delivery_id))
             return "already_recorded"
 
-        snap = row["card_snapshot"] or {}
+        client.create_message(text=cards.sent_text(patient=patient, appointment_id=appointment_id))
         now = datetime.now(UTC)
-        client.create_message(
-            text=cards.sent_text(
-                patient=snap.get("patient") or "the patient",
-                appointment_id=str(row["appointment_id"]),
-                when=formatting.long_datetime(now, snap.get("tz")),
-            ),
-            thread_key=cards.thread_key(delivery_id),
-        )
         conn.execute(
             "UPDATE image_delivery SET status = 'sent', sent_at = %s, updated_at = now() WHERE id = %s",
             (now, delivery_id),
