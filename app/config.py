@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     # Command Center's Cloud Run runtime service account. Empty = the endpoint refuses everyone.
     request_caller_emails: str = ""
 
+    # On-premise payment cards: each clinic's webhook URL is read from Secret Manager at runtime
+    # (secret name in clinics.gchat_webhook_secret). Project defaults to the runtime's own.
+    gcp_project_id: str = ""
+    webhook_cache_seconds: int = 600
+
     # Behaviour
     reminder_hours: int = 48
     outbox_batch_size: int = 20

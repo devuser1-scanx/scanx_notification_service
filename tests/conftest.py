@@ -49,7 +49,7 @@ class FakeChat:
         self._lock = threading.Lock()
         self._n = 0
 
-    def create_message(self, *, text=None, cards_v2=None, thread_key=None):
+    def create_message(self, *, text=None, cards_v2=None, thread_key=None, webhook_url=None):
         from app.chat.client import ChatError
 
         if self.delay:
@@ -59,7 +59,7 @@ class FakeChat:
         with self._lock:
             self._n += 1
             n = self._n
-            self.created.append({"text": text, "cards_v2": cards_v2, "thread_key": thread_key})
+            self.created.append({"text": text, "cards_v2": cards_v2, "thread_key": thread_key, "webhook_url": webhook_url})
         thread = f"spaces/TEST/threads/{thread_key or f't{n}'}"
         return {"name": f"spaces/TEST/messages/m{n}", "thread": {"name": thread}}
 
@@ -113,6 +113,34 @@ class FakeAcuity:
         return self.appointments.get(str(appointment_id))
 
 
+class FakeSecrets:
+    """Stands in for Secret Manager: secret name -> clinic webhook URL."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.error: Exception | None = None
+
+    def webhook_url(self, name: str) -> str:
+        from app import secret_store
+
+        if not secret_store.SECRET_NAME.match(name or ""):
+            raise secret_store.InvalidSecretName(f"Refusing to read secret {name!r}")
+        if self.error:
+            raise self.error
+        if name not in self.values:
+            raise secret_store.SecretError(f"Secret {name}: Secret Manager HTTP 404")
+        return self.values[name]
+
+
+@pytest.fixture
+def secrets_fake(monkeypatch) -> FakeSecrets:
+    from app import secret_store
+
+    fake = FakeSecrets()
+    monkeypatch.setattr(secret_store, "webhook_url", fake.webhook_url)
+    return fake
+
+
 @pytest.fixture
 def acuity_fake(monkeypatch) -> FakeAcuity:
     from app import acuity
@@ -131,12 +159,13 @@ def _schema():
         pytest.skip("TEST_DATABASE_URL not set")
     import psycopg
 
-    migration = (ROOT / "migrations" / "001_image_notifications.sql").read_text(encoding="utf-8")
+    migrations = [p.read_text(encoding="utf-8") for p in sorted((ROOT / "migrations").glob("*.sql"))]
     with psycopg.connect(TEST_DB, autocommit=True) as conn:
         conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
         conn.execute((ROOT / "tests" / "schema_stub.sql").read_text(encoding="utf-8"))
-        conn.execute(migration)
-        conn.execute(migration)  # must be safe to run twice
+        for _ in range(2):  # every migration must be safe to run twice
+            for migration in migrations:
+                conn.execute(migration)
     yield
 
 
@@ -150,7 +179,7 @@ def db(_schema):
 
     with psycopg.connect(TEST_DB, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE image_delivery, notification_outbox, cc_image_invoices, report_status, appointment "
+            "TRUNCATE image_delivery, notification_outbox, cc_image_invoices, report_status, appointment, clinics "
             "RESTART IDENTITY CASCADE"
         )
 

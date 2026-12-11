@@ -22,10 +22,12 @@ def create_message(
     text: str | None = None,
     cards_v2: list[dict] | None = None,
     thread_key: str | None = None,
+    webhook_url: str | None = None,
 ) -> dict[str, Any]:
     """Posts a message. Messages with the same thread_key go into one thread (the first one starts
-    it). Returns the created message."""
-    url = get_settings().gchat_webhook_image_invoice_sent
+    it). webhook_url posts to another space (a clinic's); by default the images space.
+    Returns the created message."""
+    url = webhook_url or get_settings().gchat_webhook_image_invoice_sent
     if not url:
         raise ChatError("GCHAT_WEBHOOK_IMAGE_INVOICE_SENT is not set")
     body: dict[str, Any] = {}

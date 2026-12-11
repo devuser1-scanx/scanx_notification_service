@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TZ = "America/Chicago"
@@ -67,6 +68,23 @@ def long_datetime(value: datetime | None, tz_name: str | None) -> str:
     if dt is None:
         return "N/A"
     return f"{dt.strftime('%b')} {dt.day}, {dt.year}, {_hour_minute(dt)}"
+
+
+def dollars(amount) -> str:
+    """Decimal/number from a numeric(10,2) column -> '$1,169.00'; None -> 'N/A'."""
+    if amount is None:
+        return "N/A"
+    return f"${Decimal(str(amount)):,.2f}"
+
+
+def parse_iso(value) -> datetime | None:
+    """A datetime, or an ISO string as Postgres' json_build_object writes it; None if unreadable."""
+    if value is None or isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
 
 
 def money(amount_cents: int | None, currency: str | None) -> str:

@@ -1,4 +1,5 @@
-"""/tasks/outbox (spec §5.3): claim pending events, dispatch, record the outcome."""
+"""/tasks/outbox (spec §5.3): claim pending events, dispatch, record the outcome in
+notification_outbox.result (the handler's return value, or 'failed')."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ from app.chat import cards, client
 from app.config import get_settings
 from app.db import transaction
 from app.handlers.invoice_paid import handle_invoice_paid
+from app.handlers.onsite_payment import PermanentFailure, handle_onsite_payment
 from app.handlers.report_sent import handle_report_sent
 from app.log import get_logger, log_fields
 
@@ -45,19 +47,23 @@ def _dispatch(row: dict[str, Any]) -> str:
         return handle_report_sent(appointment_id)
     if row["event_type"] == "image_invoice_paid":
         return handle_invoice_paid(appointment_id, int((row["payload"] or {})["invoice_id"]))
+    if row["event_type"] == "onsite_payment":
+        return handle_onsite_payment(appointment_id, row["payload"])
     raise ValueError(f"Unknown event_type {row['event_type']!r}")
 
 
-def _finish(row_id: int, *, error: str | None, give_up: bool) -> None:
+def _finish(row_id: int, *, error: str | None, give_up: bool, result: str | None = None) -> None:
     with transaction() as conn:
         if error is None:
             conn.execute(
-                "UPDATE notification_outbox SET processed_at = now(), last_error = NULL, claimed_at = NULL WHERE id = %s",
-                (row_id,),
+                "UPDATE notification_outbox SET processed_at = now(), last_error = NULL, claimed_at = NULL, result = %s "
+                "WHERE id = %s",
+                (result, row_id),
             )
         elif give_up:
             conn.execute(
-                "UPDATE notification_outbox SET processed_at = now(), last_error = %s, claimed_at = NULL WHERE id = %s",
+                "UPDATE notification_outbox SET processed_at = now(), last_error = %s, claimed_at = NULL, result = 'failed' "
+                "WHERE id = %s",
                 (error, row_id),
             )
         else:
@@ -76,6 +82,11 @@ def process_outbox() -> dict[str, int]:
         fields = log_fields(outbox_id=row["id"], event_type=row["event_type"], appointment_id=row["appointment_id"])
         try:
             outcome = _dispatch(row)
+        except PermanentFailure as exc:
+            # Retrying can't fix it (logged by the handler); close it as failed, no alert.
+            summary["failed"] += 1
+            _finish(row["id"], error=str(exc)[:1000], give_up=True)
+            continue
         except Exception as exc:  # noqa: BLE001 - every failure is recorded and retried
             error = f"{type(exc).__name__}: {exc}"[:1000]
             give_up = row["attempts"] >= s.outbox_max_attempts
@@ -95,7 +106,7 @@ def process_outbox() -> dict[str, int]:
             continue
 
         log.info(f"Outbox event processed: {outcome}", extra=fields)
-        _finish(row["id"], error=None, give_up=False)
+        _finish(row["id"], error=None, give_up=False, result=outcome)
         summary["processed"] += 1
 
     return summary

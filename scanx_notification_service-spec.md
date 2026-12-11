@@ -12,13 +12,15 @@ Build **one Cloud Run service** named **`scanx_notification_service`** (deployed
 1. Picks up "report sent" and "image invoice paid" events written by **Postgres triggers** into an **outbox table** in Cloud SQL (polled every minute by Cloud Scheduler).
 2. For each report-sent event, calls **Acuity** to see whether the patient bought the images add-on at booking (add-on ID `6728090` and `paid == "yes"`), or checks whether they paid a **Stripe image invoice** later.
 3. Posts **Google Chat cards** to the ScanX GChat space: "Image invoice paid" and "Send images to patient" (the sonographer card, with **Images sent** and **Report issue** buttons).
-4. Receives **Stripe webhooks** (`invoice.paid`) and marks the row in `cc_image_invoices` as paid.
+4. Does **not** handle Stripe itself: the existing Stripe webhook in the Command Center (set up with the $45 image invoice button) already marks `cc_image_invoices.status = 'paid'`. A trigger on that table feeds this service.
 5. Receives **Google Chat interaction events** (button clicks, a slash command for manual requests by admins).
 6. Sends a **reminder reply in the card's thread** if the sonographer hasn't pressed **Images sent** within **48 hours**.
 
+7. **Feature 2 — on-premise payment notification (§13):** when a patient pays at the clinic (`appointment.paid` flips to true), post a "Payment received" card in **that clinic's** GChat space, only if the appointment is today in the clinic's time zone.
+
 Keep it simple. The team explicitly does **not** want queues, CDNs, push/email workers or extra infrastructure. Postgres + one Cloud Run service + Cloud Scheduler + Google Chat + Stripe + Acuity is the whole system.
 
-Default language: **Node.js 20 + TypeScript** (Express, `pg`, `stripe`, `google-auth-library`, `googleapis` or plain `fetch`). If the target repo already uses another language, follow the repo.
+Default language: **Node.js 20 + TypeScript** (Express, `pg`, `google-auth-library`, `googleapis` or plain `fetch`). If the target repo already uses another language, follow the repo.
 
 ---
 
@@ -33,7 +35,7 @@ Patients can also get **patient-viewable ultrasound images** for **$45**. Images
 | Case | Trigger | What happens |
 |---|---|---|
 | **1. Opted in at booking** | Report is marked as sent (`report_status.report_sent` → true) | Service fetches the appointment from Acuity. If `addonIDs` contains `6728090` **and** `paid == "yes"` **and** `canceled == false` → post the **sonographer card**. Otherwise do nothing (unless a paid image invoice exists, see case 2). |
-| **2. Asks later** | Staff press the existing button that emails a $45 Stripe invoice (already built; it writes a row in `cc_image_invoices` and posts the existing "Image Invoice Sent" card). Patient pays. | Stripe webhook marks the invoice **paid** → trigger writes an outbox event → service posts the **"Image invoice paid"** card, then (if the report has already been sent) the **sonographer card**. If the report hasn't been sent yet, the sonographer card goes out when the report-sent event arrives. |
+| **2. Asks later** | Staff press the existing button that emails a $45 Stripe invoice (already built; it writes a row in `cc_image_invoices` and posts the existing "Image Invoice Sent" card). Patient pays. | the existing Command Center Stripe webhook marks the invoice **paid** → trigger writes an outbox event → service posts the **"Image invoice paid"** card, then (if the report has already been sent) the **sonographer card**. If the report hasn't been sent yet, the sonographer card goes out when the report-sent event arrives. |
 | **3. Manual trigger** | The client or Teresa (admins) run a slash command in GChat | Service checks they're on the admin allowlist, looks up the appointment, and posts the **sonographer card**. |
 | **Reminder** | 48 hours after the sonographer card was posted, still `pending` | Service replies **in the same card's thread** reminding the sonographer. |
 
@@ -69,7 +71,7 @@ CREATE TABLE report_status (
 | `appointment_id` | Acuity appointment ID |
 | `customer_email` | patient email the invoice went to |
 | `stripe_customer_id` | `cus_…` |
-| `stripe_invoice_id` | `in_…` — the webhook looks rows up by this |
+| `stripe_invoice_id` | `in_…` |
 | `hosted_invoice_url` | Stripe hosted invoice link (used for "View invoice" button) |
 | `amount_cents` | `4500` |
 | `currency` | `usd` |
@@ -81,7 +83,7 @@ CREATE TABLE report_status (
 | `last_stripe_event_id` | `evt_…` |
 | `created_at`, `updated_at` | timestamptz |
 
-> Note: one test row (appointment `1819320527`) already shows `status = paid` with a `last_stripe_event_id`. Before building the Stripe webhook, check whether a partial webhook already exists somewhere (another service, n8n) so we don't end up with two.
+> The existing Command Center webhook is what set `status = paid` on test row `1819320527`. Requirement for the trigger: it must change the `status` column to exactly `'paid'` (lowercase) via an UPDATE.
 
 ### 2.2 Acuity Scheduling API
 
@@ -137,7 +139,7 @@ Note: some endpoints return an array; the single-appointment endpoint returns on
 ### 2.3 Stripe
 
 - Image invoices are created and emailed by an existing staff button, which writes `cc_image_invoices`.
-- **Missing today:** nothing tells us when the invoice is paid. This service adds a webhook endpoint for that.
+- Payment status: the **existing Stripe webhook in the Command Center** (configured with the $45 image invoice button) updates `cc_image_invoices` (`status = 'paid'`, `paid_at`, `last_stripe_event_id`). This service does **not** add its own Stripe webhook; it reacts to that update through the trigger in §4.3.
 
 ### 2.4 Google Chat
 
@@ -159,20 +161,19 @@ flowchart LR
 
   SCH1[Cloud Scheduler\nevery 1 min] --> T1["/tasks/outbox"]
   SCH2[Cloud Scheduler\nhourly] --> T2["/tasks/reminders"]
-  STRIPE[Stripe] -- invoice.paid --> WH["/stripe/webhook"]
+  STRIPE[Stripe] -- invoice.paid --> CC[Command Center webhook\nexisting]
+  CC --> INV
   CHAT[Google Chat app] -- clicks, slash command, dialogs --> CE["/chat/events"]
 
   subgraph Run["Cloud Run service: scanx-notification-service"]
     T1
     T2
-    WH
     CE
   end
 
   T1 --> ACUITY[Acuity API]
   T1 --> OB
   T1 --> DEL
-  WH --> INV
   T2 --> DEL
   CE --> DEL
   T1 & T2 & CE --> GCHAT[GChat space]
@@ -180,7 +181,7 @@ flowchart LR
 
 ### 3.1 Why a Cloud Run **service**, not a job
 
-- Stripe webhooks and Google Chat interaction events need an always-reachable HTTPS endpoint that answers within seconds. A Cloud Run **job** cannot receive requests.
+- Google Chat interaction events (button clicks, dialogs, slash command) need an always-reachable HTTPS endpoint that answers within seconds. A Cloud Run **job** cannot receive requests.
 - Scheduled work (outbox polling, reminders) is triggered by **Cloud Scheduler calling the service's `/tasks/*` endpoints**, so everything lives in one deployable.
 
 ### 3.2 Why an outbox table instead of `pg_notify`
@@ -204,11 +205,12 @@ Put these in `migrations/001_image_notifications.sql` in the repo.
 ```sql
 CREATE TABLE IF NOT EXISTS notification_outbox (
   id             bigserial PRIMARY KEY,
-  event_type     text NOT NULL CHECK (event_type IN ('report_sent', 'image_invoice_paid')),
+  event_type     text NOT NULL CHECK (event_type IN ('report_sent', 'image_invoice_paid', 'onsite_payment')),
   appointment_id varchar(50) NOT NULL,
   payload        jsonb NOT NULL DEFAULT '{}'::jsonb,
   attempts       int NOT NULL DEFAULT 0,
   last_error     text,
+  result         text,          -- notified | skipped_not_today | skipped_canceled | failed (used by onsite_payment)
   created_at     timestamptz NOT NULL DEFAULT now(),
   processed_at   timestamptz
 );
@@ -263,7 +265,7 @@ FOR EACH ROW EXECUTE FUNCTION notify_report_sent();
 ALTER TABLE cc_image_invoices
   ADD COLUMN IF NOT EXISTS paid_notified_at timestamptz;   -- set once the "invoice paid" card is posted
 
--- Stripe webhook looks rows up by invoice ID
+-- optional: one row per Stripe invoice (protects against duplicates)
 CREATE UNIQUE INDEX IF NOT EXISTS cc_image_invoices_stripe_invoice_id_key
   ON cc_image_invoices (stripe_invoice_id);
 
@@ -336,7 +338,7 @@ CREATE INDEX IF NOT EXISTS image_delivery_reminder_due
 UPDATE report_status SET report_sent = true WHERE appointment_id = '<test appointment id>';
 SELECT * FROM notification_outbox ORDER BY id DESC LIMIT 5;
 
--- Case 2 simulation (normally done by the Stripe webhook)
+-- Case 2 simulation (normally done by the Command Center Stripe webhook)
 UPDATE cc_image_invoices SET status = 'paid', paid_at = now() WHERE stripe_invoice_id = '<in_...>';
 SELECT * FROM notification_outbox ORDER BY id DESC LIMIT 5;
 ```
@@ -353,7 +355,7 @@ scanx_notification_service/          # repo folder; Cloud Run name: scanx-notifi
   tsconfig.json
   migrations/001_image_notifications.sql
   src/
-    index.ts              # Express app, routes, raw body for Stripe
+    index.ts              # Express app, routes
     config.ts             # env + secrets
     db.ts                 # pg Pool over Cloud SQL unix socket
     auth.ts               # verify Cloud Scheduler OIDC + Google Chat bearer tokens
@@ -367,7 +369,6 @@ scanx_notification_service/          # repo folder; Cloud Run name: scanx-notifi
       reportSent.ts
       invoicePaid.ts
       reminders.ts
-      stripeWebhook.ts
     delivery.ts           # create/claim/update image_delivery rows
     log.ts                # structured JSON logs for Cloud Logging
   test/
@@ -379,11 +380,10 @@ scanx_notification_service/          # repo folder; Cloud Run name: scanx-notifi
 |---|---|---|---|
 | `POST /tasks/outbox` | Cloud Scheduler, every minute | OIDC token, audience = service URL, email = `SCHEDULER_SA_EMAIL` | Process pending outbox events |
 | `POST /tasks/reminders` | Cloud Scheduler, hourly | same | Send 48-hour reminders |
-| `POST /stripe/webhook` | Stripe | `Stripe-Signature` with `STRIPE_WEBHOOK_SECRET` (needs **raw body**) | Mark invoice paid |
 | `POST /chat/events` | Google Chat | Google-signed bearer token (see §7.1) | Button clicks, dialogs, slash command |
 | `GET /healthz` | anyone | none | Liveness |
 
-The service must be deployed with `--allow-unauthenticated` because Stripe and Google Chat call it from outside; every non-health endpoint verifies its caller in code.
+The service must be deployed with `--allow-unauthenticated` because Google Chat calls it from outside; every non-health endpoint verifies its caller in code.
 
 ### 5.3 `/tasks/outbox` — processing loop
 
@@ -402,7 +402,7 @@ RETURNING id, event_type, appointment_id, payload, attempts;
 ```
 
 For each claimed row:
-- dispatch by `event_type` to `handleReportSent` / `handleInvoicePaid`;
+- dispatch by `event_type` to `handleReportSent` / `handleInvoicePaid` / `handleOnsitePayment` (§13);
 - success → `UPDATE notification_outbox SET processed_at = now(), last_error = NULL WHERE id = $1`;
 - failure → `UPDATE notification_outbox SET last_error = $2 WHERE id = $1` (it will be retried next minute);
 - when `attempts` reaches 5 and it still fails → post a short alert card in the GChat space ("Image notification failed for appointment X: <error>") and set `processed_at = now()` so it stops retrying.
@@ -458,25 +458,9 @@ RETURNING *;
 SELECT * FROM image_delivery WHERE appointment_id = $1 AND status = 'pending';
 ```
 
-### 5.8 `/stripe/webhook`
+### 5.8 Stripe payments (no endpoint here)
 
-- Use the raw request body (`express.raw({ type: 'application/json' })` on this route only) and `stripe.webhooks.constructEvent(rawBody, sigHeader, STRIPE_WEBHOOK_SECRET)`.
-- Handle `invoice.paid` (optionally also `invoice.payment_succeeded`; they're equivalent for our purpose — handle both safely).
-- Run:
-
-```sql
-UPDATE cc_image_invoices
-SET status = 'paid',
-    paid_at = to_timestamp($2),        -- invoice.status_transitions.paid_at (unix seconds), fallback event.created
-    last_stripe_event_id = $3,         -- event.id
-    updated_at = now()
-WHERE stripe_invoice_id = $1           -- invoice.id
-  AND status <> 'paid';
-```
-
-- Always return `200` quickly once the signature is valid (even if no row matched — log it as a warning; it may be a non-image invoice).
-- Stripe retries; the `status <> 'paid'` guard plus the trigger's `OLD.status IS DISTINCT FROM 'paid'` guarantee one outbox event per invoice.
-- Optional, later: `invoice.payment_failed`, `invoice.voided` → update `status` accordingly (no card needed yet).
+Handled by the existing Command Center Stripe webhook, which updates `cc_image_invoices`. When it sets `status` to `'paid'`, the trigger in §4.3 writes an `image_invoice_paid` outbox row, and `/tasks/outbox` handles it (§5.5). Nothing Stripe-specific lives in this service.
 
 ### 5.9 `/chat/events`
 
@@ -569,9 +553,9 @@ Google Chat sends `Authorization: Bearer <JWT>`. Verify it with `google-auth-lib
 
 Scheduler jobs use an **OIDC token** for service account `SCHEDULER_SA_EMAIL`, audience = the service URL. Verify with `OAuth2Client.verifyIdToken({ idToken, audience: SERVICE_URL })` and check `payload.email === SCHEDULER_SA_EMAIL`.
 
-### 7.3 Stripe → `/stripe/webhook`
+### 7.3 Stripe
 
-Signature verification with `STRIPE_WEBHOOK_SECRET`; raw body required.
+Not applicable: Stripe events go to the existing Command Center webhook.
 
 ### 7.4 Posting to Google Chat as the app
 
@@ -591,8 +575,6 @@ Cards contain patient name, email and appointment details (PHI). This matches wh
 |---|---|
 | `ACUITY_USER_ID` | already exists |
 | `ACUITY_API_KEY` | already exists |
-| `STRIPE_WEBHOOK_SECRET` | new, from the Stripe dashboard after creating the endpoint (`whsec_…`) |
-| `STRIPE_SECRET_KEY` | needed only to construct the Stripe client (reuse the existing key's secret if there is one) |
 | `DB_PASS` | Cloud SQL user password (or use IAM DB auth instead) |
 
 ### 8.2 Plain env vars
@@ -659,7 +641,7 @@ gcloud run deploy scanx-notification-service \
   --service-account $SA \
   --allow-unauthenticated \
   --add-cloudsql-instances $INSTANCE_CONNECTION_NAME \
-  --set-secrets ACUITY_USER_ID=ACUITY_USER_ID:latest,ACUITY_API_KEY=ACUITY_API_KEY:latest,STRIPE_WEBHOOK_SECRET=STRIPE_WEBHOOK_SECRET:latest,STRIPE_SECRET_KEY=STRIPE_SECRET_KEY:latest,DB_PASS=DB_PASS:latest \
+  --set-secrets ACUITY_USER_ID=ACUITY_USER_ID:latest,ACUITY_API_KEY=ACUITY_API_KEY:latest,DB_PASS=DB_PASS:latest \
   --set-env-vars INSTANCE_CONNECTION_NAME=...,DB_NAME=scanx_app,DB_USER=...,GCHAT_SPACE=spaces/...,IMAGES_ADDON_ID=6728090,REMINDER_HOURS=48,SCHEDULER_SA_EMAIL=$SCHED_SA,ADMIN_EMAILS=...,SONOGRAPHER_EMAILS=...
 # then set SERVICE_URL / CHAT_AUDIENCE with the URL printed above:
 gcloud run services update scanx-notification-service --region $REGION --update-env-vars SERVICE_URL=https://...,CHAT_AUDIENCE=...
@@ -680,7 +662,7 @@ Source deploy notes (Google Cloud buildpacks, Node.js):
 
 ### 9.1 Stripe
 
-Dashboard → Developers → Webhooks → Add endpoint `https://<service-url>/stripe/webhook`, events `invoice.paid` (and optionally `invoice.payment_failed`, `invoice.voided`). Copy the signing secret into Secret Manager as `STRIPE_WEBHOOK_SECRET` and redeploy. Use **test mode** first.
+No change: the existing Command Center webhook already receives `invoice.paid`. Just confirm it sets `status = 'paid'` on `cc_image_invoices`.
 
 ### 9.2 Google Chat app
 
@@ -700,9 +682,9 @@ Google Cloud console → Google Chat API → Configuration:
 1. **Migrations:** flip `report_sent` on a test row → one `report_sent` outbox row; flip again → no new row. Mark a test invoice `paid` → one `image_invoice_paid` row; update it again → no new row.
 2. **Case 1:** test Acuity booking with add-on 6728090 and paid → mark report sent → within a minute the sonographer card appears; `image_delivery` row `pending` with message/thread names.
 3. **Case 1 negative:** booking without the add-on → report sent → no card.
-4. **Case 2:** create a test-mode Stripe invoice via the existing button → pay it with a test card → webhook marks row paid → "Image invoice paid" card → sonographer card (report already sent).
+4. **Case 2:** create a test-mode Stripe invoice via the existing button → pay it with a test card → the Command Center webhook marks the row paid → "Image invoice paid" card → sonographer card (report already sent).
 5. **Case 2, paid before report:** pay invoice, then mark report sent → paid card first, sonographer card after report sent.
-6. **Idempotency:** resend the same Stripe event from the dashboard → no duplicate cards. Run `/tasks/outbox` twice concurrently → no duplicates.
+6. **Idempotency:** resend the same Stripe event from the dashboard → the row is already paid, so no new outbox row and no duplicate cards. Run `/tasks/outbox` twice concurrently → no duplicates.
 7. **Buttons:** non-sonographer presses Images sent → private refusal. Sonographer presses → card updates, row `sent`. Report issue → dialog → reason saved, thread reply mentions admins.
 8. **Manual:** admin runs `/request-images` with a valid ID → card posted; non-admin → refusal; duplicate → "already open".
 9. **Reminder:** set `card_posted_at = now() - interval '49 hours'` on a pending row → call `/tasks/reminders` → one reply in the thread; call again → no second reply.
@@ -720,7 +702,6 @@ Google Cloud console → Google Chat API → Configuration:
 | 4 | Can admins press Images sent themselves? | `ADMINS_CAN_MARK_SENT=false`. |
 | 5 | Is Acuity `paid == "yes"` the right signal, given test bookings show `amountPaid: "0.00"`? | Use `paid == "yes"`. Confirm with real bookings. |
 | 6 | `report_status.report_sent_at` is `timestamp without time zone`. | Recommend `ALTER TABLE report_status ALTER COLUMN report_sent_at TYPE timestamptz USING report_sent_at AT TIME ZONE 'UTC';` (confirm which zone existing values are in first). |
-| 7 | Is there already a partial Stripe webhook (one test invoice shows `paid`)? | Check before deploying; don't run two. |
 | 8 | Does the existing "Image Invoice Sent" card come from a place that could instead go through this service later? | Leave it as is for now. |
 
 ---
@@ -733,5 +714,171 @@ Google Cloud console → Google Chat API → Configuration:
 - Trigger moved from n8n to a Postgres trigger on `report_status` (2026-12-03), then from `pg_notify` to an outbox table (2026-12-10) because of Cloud Run scale-to-zero.
 - Final cases: (1) opted + paid at booking → sonographer card after report sent; (2) asked later → invoice sent (existing card) → invoice paid card → sonographer card.
 - Client (2026-12-07): "I want to trigger a notification in the chat window so that either me or Teresa can trigger this notification in the chat, and the respective sonographer will take care of sending. Only the sonographer can send those images."
+- 2026-12-10: Stripe payment status comes from the existing Command Center webhook, not this service.
 - 2026-12-10: sonographer card shows patient email instead of the image payment line; add a 48-hour reminder in the same card thread.
-- Architecture board: https://claude.ai/artifact/QQdooD6f2958riyMoTsmKq
+- Architecture board: https://claude.ai/artifact/QQdooD6f2958riyMoTsmKq (page 1: image notifications; page 2: "On premise payment notification")
+- 2026-12-11: added Feature 2, on-premise payment notification (§13). Agreed: reuse the outbox, no cleanup job, store each clinic's webhook secret name in `clinics.gchat_webhook_secret`.
+
+---
+
+## 13. Feature 2 — On-premise payment notification
+
+> Same service, same outbox, same `/tasks/outbox` loop. No new Scheduler job, no new endpoint, no Chat app needed (the card has no action buttons, so it is posted through each clinic's existing **incoming webhook**).
+> If Feature 1 is already built, this is an additive change: one migration file, one new handler, one card builder.
+
+### 13.1 Problem
+
+Clinic staff often book appointments with payment pending. Many patients pay after they arrive, while the sonographer is busy with another patient. Today the sonographer has to go back to the appointment board to check whether the payment came in. Goal: as soon as the patient pays, post a small **"Payment received"** card in **that clinic's** GChat space.
+
+How we tell this payment apart from others: we don't listen to Stripe at all for this feature. We react to `appointment.paid` changing from `false` to `true` on an **UPDATE** (a booking paid online at creation is an INSERT and never fires), and we only notify if the appointment is **today in the clinic's time zone**. Image invoice payments ($45) live in `cc_image_invoices` and never touch `appointment.paid`, so they are excluded automatically.
+
+### 13.2 Existing tables used (from `\d appointment`, `\d clinics` on 2026-12-11)
+
+`appointment` (relevant columns):
+
+| column | type | use |
+|---|---|---|
+| `id` | integer PK | |
+| `appointment_id` | varchar(50), unique | Acuity ID, outbox key |
+| `first_name`, `last_name` | varchar(100) | card |
+| `phone`, `email` | varchar | optional on card |
+| `appointment_type` | varchar(150) | exam; strip from `" + (Optional)"` onwards |
+| `category` | varchar(50) | |
+| `date` | timestamp **without** time zone | **do not use** for the "today" check |
+| `time` | varchar(20) | |
+| `price`, `price_sold`, `amount_paid` | numeric(10,2) | card: amount paid, balance |
+| `paid` | boolean default false | **the trigger watches this** |
+| `calendar`, `location` | varchar(100) | |
+| `appointment_datetime` | **timestamptz** | **use this** for the "today" check |
+| `clinic_id` | integer → `clinics(id)` | clinic lookup |
+| `canceled` | boolean default false | skip if true |
+| `booking_mode`, `scheduled_by` | varchar(255) | informational |
+| `checkin`, `checked_in_at` | boolean / timestamp | informational |
+
+Existing trigger on `appointment`: `trg_queue_refund AFTER INSERT OR UPDATE OF status_label, paid, canceled … EXECUTE FUNCTION queue_refund_on_status_change()`. The new trigger sits alongside it; do not modify `trg_queue_refund`.
+
+`clinics`:
+
+| column | type |
+|---|---|
+| `id` | integer PK |
+| `name` | text not null |
+| `address`, `city`, `phone`, `map_link` | text |
+| `latitude`, `longitude` | numeric(10,6) |
+| `timezone` | varchar(50), e.g. `America/Chicago` |
+
+Three clinics today: **Dallas, Fairview, Arlington**. Their GChat incoming-webhook URLs are in Secret Manager as **`GCHAT_WEBHOOK_DALLAS`**, **`GCHAT_WEBHOOK_FAIRVIEW`**, **`GCHAT_WEBHOOK_ARLINGTON`**.
+
+### 13.3 Migration `migrations/002_onsite_payment.sql`
+
+```sql
+-- 1. Clinics: which secret holds each clinic's GChat webhook
+ALTER TABLE clinics ADD COLUMN IF NOT EXISTS gchat_webhook_secret text;
+
+-- check names first: SELECT id, name, city FROM clinics ORDER BY id;
+UPDATE clinics SET gchat_webhook_secret = 'GCHAT_WEBHOOK_DALLAS'    WHERE city ILIKE 'dallas';
+UPDATE clinics SET gchat_webhook_secret = 'GCHAT_WEBHOOK_FAIRVIEW'  WHERE city ILIKE 'fairview';
+UPDATE clinics SET gchat_webhook_secret = 'GCHAT_WEBHOOK_ARLINGTON' WHERE city ILIKE 'arlington';
+-- verify: SELECT id, name, city, gchat_webhook_secret FROM clinics ORDER BY id;
+-- (if two clinics share a city, update by id instead)
+
+-- 2. Outbox: allow the new event type and record the outcome
+--    (no-ops if 001 was already run with the updated definition in §4.1)
+ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_event_type_check;
+ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_event_type_check
+  CHECK (event_type IN ('report_sent', 'image_invoice_paid', 'onsite_payment'));
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS result text;
+  -- notified | skipped_not_today | skipped_canceled | failed
+
+-- 3. Trigger on appointment: paid false -> true on UPDATE only
+CREATE OR REPLACE FUNCTION notify_onsite_payment()
+RETURNS trigger AS $$
+BEGIN
+  IF NEW.paid IS TRUE AND OLD.paid IS DISTINCT FROM TRUE THEN
+    INSERT INTO notification_outbox (event_type, appointment_id, payload)
+    VALUES ('onsite_payment', NEW.appointment_id,
+            json_build_object('amount_paid', NEW.amount_paid,
+                              'paid_detected_at', now())::jsonb);
+  END IF;
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_appointment_onsite_payment ON appointment;
+CREATE TRIGGER trg_appointment_onsite_payment
+AFTER UPDATE OF paid ON appointment
+FOR EACH ROW EXECUTE FUNCTION notify_onsite_payment();
+```
+
+**No cleanup job.** Outbox rows are kept as the history of what was notified or skipped (decided 2026-12-11).
+
+### 13.4 `handleOnsitePayment(outboxRow)`
+
+1. Load the appointment with its clinic and the "is today" check, all in SQL:
+
+```sql
+SELECT a.appointment_id, a.first_name, a.last_name, a.phone, a.appointment_type,
+       a.amount_paid, a.price_sold, a.canceled, a.appointment_datetime,
+       c.id AS clinic_id, c.name AS clinic_name, c.gchat_webhook_secret,
+       COALESCE(c.timezone, 'America/Chicago') AS tz,
+       (a.appointment_datetime AT TIME ZONE COALESCE(c.timezone, 'America/Chicago'))::date
+         = (now() AT TIME ZONE COALESCE(c.timezone, 'America/Chicago'))::date AS is_today
+FROM appointment a
+JOIN clinics c ON c.id = a.clinic_id
+WHERE a.appointment_id = $1;
+```
+
+2. Decide:
+   - no row (appointment missing or no `clinic_id`) → `result = 'failed'`, `last_error = 'appointment or clinic not found'`, mark processed, log a warning;
+   - `canceled` → `result = 'skipped_canceled'`, mark processed;
+   - `NOT is_today` → `result = 'skipped_not_today'`, mark processed;
+   - `gchat_webhook_secret IS NULL` → `result = 'failed'`, `last_error = 'clinic has no gchat_webhook_secret'`, mark processed, log an error;
+   - otherwise continue.
+3. Resolve the webhook URL: read secret `projects/$PROJECT/secrets/<gchat_webhook_secret>/versions/latest` with the Secret Manager client **at runtime** (the name comes from the DB, so it can't be mounted as an env var). Cache URLs in memory for ~10 minutes.
+4. POST the **Payment received** card (§13.5) to that webhook URL. Use `threadKey=onsite-payment-<appointment_id>` with `messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD` so a rare duplicate lands in the same thread instead of a new one.
+5. On success: `UPDATE notification_outbox SET processed_at = now(), result = 'notified', last_error = NULL WHERE id = $1`.
+6. On error: leave `processed_at` NULL, set `last_error`; the normal outbox retry rules apply (5 attempts, then `result = 'failed'`, mark processed, and post the alert described in §5.3).
+
+Re-firing: if `paid` goes true → false → true, the trigger fires again and a second card can be posted. That's acceptable (it reflects a real change); no extra guard needed.
+
+### 13.5 "Payment received" card (cardsV2, posted via incoming webhook)
+
+Style it like the existing "Image Invoice Sent" card.
+
+- Header: `Payment Received` / subtitle `Patient paid at the clinic`
+- Lines (**bold label:** value):
+  - **Patient:** First Last
+  - **Appointment ID:** 1823748533
+  - **Appointment:** `12/11/2026 2:15 PM` (from `appointment_datetime` in `tz`)
+  - **Clinic:** clinic name
+  - **Exam:** `appointment_type` up to `" + (Optional)"`
+  - **Amount paid:** `$169.00` (`amount_paid`; if `amount_paid < price_sold`, also show **Balance:** `price_sold - amount_paid`)
+  - **Paid at:** time the event was detected (`payload.paid_detected_at` in `tz`)
+  - **Payment:** `Paid` in green
+- No buttons.
+
+### 13.6 Config and permissions
+
+- Grant the runtime service account `roles/secretmanager.secretAccessor` on `GCHAT_WEBHOOK_DALLAS`, `GCHAT_WEBHOOK_FAIRVIEW`, `GCHAT_WEBHOOK_ARLINGTON` (or project-wide if already granted in §9).
+- Add env var `GCP_PROJECT_ID` if the code needs it to build secret paths.
+- Dependency: `@google-cloud/secret-manager`.
+- No new Scheduler job: the existing every-minute `/tasks/outbox` job covers it. Latency ≈ up to 1 minute. (Cloud Scheduler can't run more often than once a minute.)
+
+### 13.7 Tests
+
+1. Today's test appointment at Dallas with `paid = false` → `UPDATE appointment SET paid = true WHERE appointment_id = '…'` → within a minute a card appears in the **Dallas** space; outbox row `result = 'notified'`.
+2. Same for an appointment **tomorrow** → no card; `result = 'skipped_not_today'`.
+3. Canceled appointment → `result = 'skipped_canceled'`.
+4. Update `paid = true` again on an already-paid row → no new outbox row.
+5. New appointment inserted with `paid = true` (online booking) → no outbox row.
+6. Clinic with `gchat_webhook_secret = NULL` → `result = 'failed'`, error logged.
+7. Partial payment (`amount_paid < price_sold`) → card shows the balance.
+8. Time zone edge: appointment at 11:30 PM clinic time, run at 11:45 PM clinic time → still "today".
+
+### 13.8 Open questions (defaults implemented)
+
+| # | Question | Default |
+|---|---|---|
+| 1 | How soon after the patient pays does `appointment.paid` change (what syncs it from Acuity/Stripe)? | Assumed within about a minute. If it's slower, the card is slower; nothing else changes. |
+| 2 | Notify only for staff-booked appointments (`booking_mode = 'manual'`)? | No: any appointment paid on its day. Add a filter later if needed. |
+| 3 | Notify partial payments? | `paid` is the trigger; if Acuity marks a partial payment as `paid`, the card shows the balance. |

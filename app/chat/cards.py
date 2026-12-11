@@ -135,6 +135,39 @@ def invoice_paid_card(*, appt: dict | None, invoice: dict) -> list[dict]:
     ]
 
 
+# --- "Payment received" (on-premise payment, posted in the clinic's own space) ------------------------------
+
+
+def payment_received_card(*, row: dict, paid_detected_at: datetime | None) -> list[dict]:
+    """row: the appointment joined with its clinic (handlers/onsite_payment.py). No buttons."""
+    tz = row.get("tz") or fmt.DEFAULT_TZ
+    patient = " ".join(p for p in (row.get("first_name"), row.get("last_name")) if p).strip() or MISSING
+    pairs = [
+        ("Patient", _esc(patient)),
+        ("Appointment ID", _esc(row["appointment_id"])),
+        ("Appointment", _esc(fmt.short_datetime(row.get("appointment_datetime"), tz))),
+        ("Clinic", _esc(row.get("clinic_name") or MISSING)),
+        ("Exam", _esc(fmt.exam_type(row.get("appointment_type")))),
+        ("Amount paid", _esc(fmt.dollars(row.get("amount_paid")))),
+    ]
+    paid, price = row.get("amount_paid"), row.get("price_sold")
+    if paid is not None and price is not None and paid < price:
+        pairs.append(("Balance", _esc(fmt.dollars(price - paid))))
+    pairs += [
+        ("Paid at", _esc(fmt.short_datetime(paid_detected_at, tz))),
+        ("Payment", f'<font color="{GREEN}">Paid</font>'),
+    ]
+    return [
+        {
+            "cardId": f"payment-received-{row['appointment_id']}",
+            "card": {
+                "header": {"title": "Payment Received", "subtitle": "Patient paid at the clinic"},
+                "sections": [_title_section("PAYMENT RECEIVED"), {"widgets": _rows(pairs)}],
+            },
+        }
+    ]
+
+
 # --- Plain-text messages (posted in the space, not as thread replies) -----------------------------------------------------------
 
 
@@ -159,4 +192,5 @@ def reminder_text(*, patient: str, appointment_id: str, hours: int) -> str:
 
 
 def failure_alert_text(*, appointment_id: str, event_type: str, error: str) -> str:
-    return f"🚨 Image notification failed for appointment {appointment_id} ({event_type}): {error[:300]}"
+    what = "Payment notification" if event_type == "onsite_payment" else "Image notification"
+    return f"🚨 {what} failed for appointment {appointment_id} ({event_type}): {error[:300]}"

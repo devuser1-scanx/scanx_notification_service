@@ -1,7 +1,24 @@
 -- Minimal copies of the existing scanx_app tables the migration builds on (test database only).
 
+CREATE TABLE clinics (
+  id       serial PRIMARY KEY,
+  name     text NOT NULL,
+  city     text,
+  timezone varchar(50)
+);
+
+-- The columns of the real appointment table that the on-premise payment card reads.
 CREATE TABLE appointment (
-  appointment_id varchar(50) PRIMARY KEY
+  appointment_id       varchar(50) PRIMARY KEY,
+  first_name           varchar(100),
+  last_name            varchar(100),
+  appointment_type     varchar(150),
+  price_sold           numeric(10,2),
+  amount_paid          numeric(10,2),
+  paid                 boolean DEFAULT false,
+  canceled             boolean DEFAULT false,
+  appointment_datetime timestamptz,
+  clinic_id            integer REFERENCES clinics(id)
 );
 
 CREATE TABLE report_status (

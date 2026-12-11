@@ -168,7 +168,7 @@ run_step "Building and deploying ${SERVICE}" \
     --cpu 1 \
     --timeout 300 \
     --set-secrets "DB_URL=DB_URL:latest,ACUITY_USER_ID=ACUITY_USER_ID:latest,ACUITY_API_KEY=ACUITY_API_KEY:latest,GCHAT_WEBHOOK_IMAGE_INVOICE_SENT=GCHAT_WEBHOOK_IMAGE_INVOICE_SENT:latest,IMAGES_ADDON_ID=IMAGES_ADDON_ID:latest" \
-    --set-env-vars "^|^SERVICE_URL=${SERVICE_URL}|SCHEDULER_SA_EMAIL=${SCHED_SA}|REQUEST_CALLER_EMAILS=${REQUEST_CALLER_EMAILS}|REMINDER_HOURS=48"
+    --set-env-vars "^|^SERVICE_URL=${SERVICE_URL}|SCHEDULER_SA_EMAIL=${SCHED_SA}|REQUEST_CALLER_EMAILS=${REQUEST_CALLER_EMAILS}|REMINDER_HOURS=48|GCP_PROJECT_ID=${PROJECT_ID}"
 
 # --- 4. check ----------------------------------------------------------------------------------
 

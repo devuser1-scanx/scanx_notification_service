@@ -1,6 +1,7 @@
 # scanx_notification_service
 
 This service tells the sonographer in Google Chat when a patient's ultrasound images are due, and tracks that they were sent.
+It also tells a clinic's Chat space when a patient pays at the clinic on the day of their appointment ("Payment Received").
 It's one FastAPI service on Cloud Run (`scanx-notification-service`). The original design is in
 [scanx_notification_service-spec.md](scanx_notification_service-spec.md); the differences are listed below.
 
@@ -11,9 +12,31 @@ cc_image_invoices.status → paid ───┼─ triggers → notification_outb
    Stripe webhook, already live)   │
 "Images sent" link ─ /images/{id}/sent ─ first click: ✅ marked as sent; later clicks: ❌ already marked (in the space)
 Cloud Scheduler, hourly ─ /tasks/reminders ─ one ⏰ reminder in the space if still pending 48 h after the card
+appointment.paid false → true (UPDATE) ─ trigger → notification_outbox ─ /tasks/outbox ─ "Payment Received" card in that clinic's space
 ```
 
-Every message is posted through the space's existing incoming webhook (`GCHAT_WEBHOOK_IMAGE_INVOICE_SENT`). No Google Chat app is involved.
+Image messages are posted through the images space's existing incoming webhook (`GCHAT_WEBHOOK_IMAGE_INVOICE_SENT`).
+"Payment Received" cards go to each clinic's own space (see below). No Google Chat app is involved.
+
+## Payment Received (on-premise payment)
+
+When `appointment.paid` changes from false to true on an UPDATE, the `trg_appointment_onsite_payment` trigger writes an
+`onsite_payment` event. Online bookings paid at creation are INSERTs and never fire it; image invoices never touch `appointment.paid`.
+
+| Situation | `notification_outbox.result` | Card |
+|---|---|---|
+| Appointment is today in the clinic's time zone | `notified` | Posted in the clinic's space |
+| Appointment is on another day | `skipped_not_today` | none |
+| Appointment is canceled | `skipped_canceled` | none |
+| Appointment missing, no clinic, or clinic has no `gchat_webhook_secret` | `failed` (no retries, logged) | none |
+| Secret Manager or Chat unavailable | retried each minute; after 5 attempts `failed` + 🚨 alert in the images space | when it succeeds |
+
+- **Which space:** `clinics.gchat_webhook_secret` holds the *name* of the Secret Manager secret with that clinic's webhook URL
+  (`GCHAT_WEBHOOK_DALLAS`, `GCHAT_WEBHOOK_FAIRVIEW`, `GCHAT_WEBHOOK_ARLINGTON`). The service reads it at runtime and caches it for 10 minutes.
+  Only secrets named `GCHAT_WEBHOOK_*` are read, and only `https://chat.googleapis.com/` URLs are used.
+- **The card:** Patient, Appointment ID, Appointment, Clinic, Exam, Amount paid (plus Balance if less than `price_sold`), Paid at, Payment: Paid. No buttons.
+- **Duplicates:** if `paid` goes true → false → true, a second card is posted (a real change). A retry after a post that succeeded lands in the same thread (`threadKey=onsite-payment-<id>`).
+- **`notification_outbox.result`** is filled in for every event type: the handler's outcome (`card_posted`, `waiting_for_report`, …) or `failed`.
 
 ## Buttons
 
@@ -57,11 +80,15 @@ How the Images sent button behaves:
   - `image_delivery.card_snapshot` keeps the patient details for the ✅, ❌ and ⏰ messages.
   - `image_delivery.action_token` holds each card's link token.
 - **No repeat cards.** Once images are marked sent for an appointment, no new card is posted for it.
+- **Clinic webhooks are read over the Secret Manager REST API** with google-auth (already a dependency), not the Secret Manager client library.
 
 ## Database
 
-Paste [migrations/001_image_notifications.sql](migrations/001_image_notifications.sql) into psql in Cloud Shell
-(`gcloud sql connect <instance> --user=<table owner> --database=scanx_app`). It runs in one transaction and is safe to run twice. If you already ran an earlier version, run it again; it adds `image_delivery.action_token`.
+Paste [migrations/001_image_notifications.sql](migrations/001_image_notifications.sql), then
+[migrations/002_onsite_payment.sql](migrations/002_onsite_payment.sql), into psql in Cloud Shell
+(`gcloud sql connect <instance> --user=<table owner> --database=scanx_app`). Each runs in one transaction and is safe to run twice.
+If you already ran an earlier version of 001, run it again; it adds `image_delivery.action_token`.
+002 must be in place before this version is deployed: the outbox writes `notification_outbox.result` for every event.
 
 ## Configuration
 
@@ -73,6 +100,7 @@ Secrets from Secret Manager, mounted under the same names:
 | `ACUITY_USER_ID`, `ACUITY_API_KEY` | Acuity basic auth |
 | `GCHAT_WEBHOOK_IMAGE_INVOICE_SENT` | The space's incoming webhook. Every card and reply goes through it. |
 | `IMAGES_ADDON_ID` | Acuity add-on ID for images (`6728090`) |
+| `GCHAT_WEBHOOK_DALLAS`, `GCHAT_WEBHOOK_FAIRVIEW`, `GCHAT_WEBHOOK_ARLINGTON` | Each clinic's incoming webhook. **Not mounted:** read at runtime by the name in `clinics.gchat_webhook_secret`. |
 
 Plain environment variables (set by [deploy.sh](deploy.sh)):
 
@@ -83,6 +111,8 @@ Plain environment variables (set by [deploy.sh](deploy.sh)):
 | `REQUEST_CALLER_EMAILS` | Command Center's runtime service account | Who may call `POST /requests/images`. Empty = endpoint off. |
 | `REMINDER_HOURS` | `48` | One reminder per request |
 | `OUTBOX_BATCH_SIZE`, `OUTBOX_MAX_ATTEMPTS` | `20`, `5` | After the last attempt fails, an alert is posted in the space |
+| `GCP_PROJECT_ID` | `vernal-maker-473121-k4` | Project of the clinic webhook secrets |
+| `WEBHOOK_CACHE_SECONDS` | `600` | How long a clinic webhook URL is cached |
 
 ## Deploy
 
@@ -93,7 +123,8 @@ Plain environment variables (set by [deploy.sh](deploy.sh)):
    SA=scanx-notification-service@$PROJECT.iam.gserviceaccount.com
    gcloud iam service-accounts create scanx-notification-service --display-name="ScanX notification service (Cloud Run runtime)"
    gcloud iam service-accounts create scheduler-invoker --display-name="Cloud Scheduler -> scanx-notification-service"
-   for S in DB_URL ACUITY_USER_ID ACUITY_API_KEY GCHAT_WEBHOOK_IMAGE_INVOICE_SENT IMAGES_ADDON_ID; do
+   for S in DB_URL ACUITY_USER_ID ACUITY_API_KEY GCHAT_WEBHOOK_IMAGE_INVOICE_SENT IMAGES_ADDON_ID \
+            GCHAT_WEBHOOK_DALLAS GCHAT_WEBHOOK_FAIRVIEW GCHAT_WEBHOOK_ARLINGTON; do
      gcloud secrets add-iam-policy-binding $S --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor
    done
    gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --role=roles/cloudsql.client
