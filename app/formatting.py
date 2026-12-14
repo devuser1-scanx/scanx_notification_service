@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TZ = "America/Chicago"
@@ -68,13 +67,6 @@ def long_datetime(value: datetime | None, tz_name: str | None) -> str:
     if dt is None:
         return "N/A"
     return f"{dt.strftime('%b')} {dt.day}, {dt.year}, {_hour_minute(dt)}"
-
-
-def dollars(amount) -> str:
-    """Decimal/number from a numeric(10,2) column -> '$1,169.00'; None -> 'N/A'."""
-    if amount is None:
-        return "N/A"
-    return f"${Decimal(str(amount)):,.2f}"
 
 
 def parse_iso(value) -> datetime | None:

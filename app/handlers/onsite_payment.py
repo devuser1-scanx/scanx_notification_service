@@ -26,9 +26,8 @@ class PermanentFailure(Exception):
 
 
 _LOAD = """
-SELECT a.appointment_id, a.first_name, a.last_name, a.appointment_type,
-       a.amount_paid, a.price_sold, a.canceled, a.appointment_datetime,
-       c.id AS clinic_id, c.name AS clinic_name, c.gchat_webhook_secret,
+SELECT a.appointment_id, a.first_name, a.last_name, a.canceled,
+       c.id AS clinic_id, c.gchat_webhook_secret,
        COALESCE(c.timezone, %(default_tz)s) AS tz,
        (a.appointment_datetime AT TIME ZONE COALESCE(c.timezone, %(default_tz)s))::date
          = (now() AT TIME ZONE COALESCE(c.timezone, %(default_tz)s))::date AS is_today

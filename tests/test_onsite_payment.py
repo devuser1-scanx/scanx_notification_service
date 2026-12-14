@@ -6,7 +6,6 @@ Unit tests need nothing; the DB tests need TEST_DATABASE_URL (see conftest)."""
 from __future__ import annotations
 
 import base64
-from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
@@ -120,24 +119,11 @@ def test_paid_today_posts_card_in_clinic_space(db, chat, secrets_fake):
     header = msg["cards_v2"][0]["card"]["header"]
     assert header == {"title": "Payment Received", "subtitle": "Patient paid at the clinic"}
     text = card_text(msg)
-    for expected in ("<b>Patient:</b> Test_notify_1 TEST", f"<b>Appointment ID:</b> {APPT}",
-                     "<b>Clinic:</b> Dallas Location", "<b>Exam:</b> Abdominal Ultrasound (Complete)",
-                     "<b>Amount paid:</b> $169.00", "Paid</font>"):
-        assert expected in text
-    assert "Balance" not in text
+    assert "<b>Patient:</b> Test_notify_1 TEST" in text
+    assert '<b>Paid at:</b> <font color="#0f9d58">' in text
 
     row = outbox_row(db)
     assert row["result"] == "notified" and row["processed_at"] is not None and row["last_error"] is None
-
-
-def test_partial_payment_shows_balance(db, chat, secrets_fake):
-    secrets_fake.values["GCHAT_WEBHOOK_DALLAS"] = DALLAS_URL
-    clinic = make_clinic(db)
-    make_unpaid_appointment(db, clinic, amount_paid="100.00", price_sold="169.00")
-    pay_at_clinic(db)
-    process_outbox()
-    text = card_text(chat.created[0])
-    assert "<b>Amount paid:</b> $100.00" in text and "<b>Balance:</b> $69.00" in text
 
 
 def test_tomorrow_is_skipped(db, chat, secrets_fake):
@@ -249,26 +235,20 @@ def test_other_events_record_their_result(db, chat, acuity_fake):
 # --- unit: card -----------------------------------------------------------------------------------------
 
 
-def test_card_formats_values_in_clinic_time_zone():
-    row = {
-        "appointment_id": APPT, "first_name": "Ann", "last_name": "<Lee>", "appointment_type": None,
-        "amount_paid": Decimal("1169.5"), "price_sold": Decimal("1200"), "clinic_name": "Fairview",
-        "appointment_datetime": datetime(2026, 12, 11, 20, 15, tzinfo=UTC), "tz": "America/Chicago",
-    }
+def test_card_shows_only_patient_and_green_paid_at():
+    row = {"appointment_id": APPT, "first_name": "Ann", "last_name": "<Lee>", "tz": "America/Chicago"}
     msg = {"cards_v2": cards.payment_received_card(row=row, paid_detected_at=formatting.parse_iso("2026-12-11T20:40:00+00:00"))}
     text = card_text(msg)
-    assert "<b>Patient:</b> Ann &lt;Lee&gt;" in text  # escaped
-    assert "<b>Appointment:</b> 12/11/2026 2:15 PM" in text
-    assert "<b>Exam:</b> N/A" in text
-    assert "<b>Amount paid:</b> $1,169.50" in text and "<b>Balance:</b> $30.50" in text
-    assert "<b>Paid at:</b> 12/11/2026 2:40 PM" in text
+    assert text.split("\n")[1:] == [  # after the section title: just these two rows
+        "<b>Patient:</b> Ann &lt;Lee&gt;",  # escaped
+        '<b>Paid at:</b> <font color="#0f9d58">12/11/2026 2:40 PM</font>',  # clinic time zone, green
+    ]
     assert "buttonList" not in str(msg)  # no buttons
 
 
 def test_parse_iso_handles_missing_and_bad_values():
     assert formatting.parse_iso(None) is None
     assert formatting.parse_iso("not a date") is None
-    assert formatting.dollars(None) == "N/A"
 
 
 # --- unit: Secret Manager reader --------------------------------------------------------------------------

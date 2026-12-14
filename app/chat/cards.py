@@ -144,18 +144,7 @@ def payment_received_card(*, row: dict, paid_detected_at: datetime | None) -> li
     patient = " ".join(p for p in (row.get("first_name"), row.get("last_name")) if p).strip() or MISSING
     pairs = [
         ("Patient", _esc(patient)),
-        ("Appointment ID", _esc(row["appointment_id"])),
-        ("Appointment", _esc(fmt.short_datetime(row.get("appointment_datetime"), tz))),
-        ("Clinic", _esc(row.get("clinic_name") or MISSING)),
-        ("Exam", _esc(fmt.exam_type(row.get("appointment_type")))),
-        ("Amount paid", _esc(fmt.dollars(row.get("amount_paid")))),
-    ]
-    paid, price = row.get("amount_paid"), row.get("price_sold")
-    if paid is not None and price is not None and paid < price:
-        pairs.append(("Balance", _esc(fmt.dollars(price - paid))))
-    pairs += [
-        ("Paid at", _esc(fmt.short_datetime(paid_detected_at, tz))),
-        ("Payment", f'<font color="{GREEN}">Paid</font>'),
+        ("Paid at", f'<font color="{GREEN}">{_esc(fmt.short_datetime(paid_detected_at, tz))}</font>'),
     ]
     return [
         {
