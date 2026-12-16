@@ -34,7 +34,7 @@ When `appointment.paid` changes from false to true on an UPDATE, the `trg_appoin
 - **Which space:** `clinics.gchat_webhook_secret` holds the *name* of the Secret Manager secret with that clinic's webhook URL
   (`GCHAT_WEBHOOK_DALLAS`, `GCHAT_WEBHOOK_FAIRVIEW`, `GCHAT_WEBHOOK_ARLINGTON`). The service reads it at runtime and caches it for 10 minutes.
   Only secrets named `GCHAT_WEBHOOK_*` are read, and only `https://chat.googleapis.com/` URLs are used.
-- **The card:** only Patient and Paid at (the date and time in green, in the clinic's time zone). No buttons.
+- **The card:** only Patient and Paid at (the date and time in green, in the clinic's time zone). No title, heading or buttons.
 - **Duplicates:** if `paid` goes true → false → true, a second card is posted (a real change). A retry after a post that succeeded lands in the same thread (`threadKey=onsite-payment-<id>`).
 - **`notification_outbox.result`** is filled in for every event type: the handler's outcome (`card_posted`, `waiting_for_report`, …) or `failed`.
 

@@ -139,7 +139,8 @@ def invoice_paid_card(*, appt: dict | None, invoice: dict) -> list[dict]:
 
 
 def payment_received_card(*, row: dict, paid_detected_at: datetime | None) -> list[dict]:
-    """row: the appointment joined with its clinic (handlers/onsite_payment.py). No buttons."""
+    """row: the appointment joined with its clinic (handlers/onsite_payment.py). Just the two
+    rows: no header, section title or buttons, to keep the card small."""
     tz = row.get("tz") or fmt.DEFAULT_TZ
     patient = " ".join(p for p in (row.get("first_name"), row.get("last_name")) if p).strip() or MISSING
     pairs = [
@@ -149,10 +150,7 @@ def payment_received_card(*, row: dict, paid_detected_at: datetime | None) -> li
     return [
         {
             "cardId": f"payment-received-{row['appointment_id']}",
-            "card": {
-                "header": {"title": "Payment Received", "subtitle": "Patient paid at the clinic"},
-                "sections": [_title_section("PAYMENT RECEIVED"), {"widgets": _rows(pairs)}],
-            },
+            "card": {"sections": [{"widgets": _rows(pairs)}]},
         }
     ]
 

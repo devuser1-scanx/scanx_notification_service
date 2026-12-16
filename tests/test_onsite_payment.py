@@ -116,8 +116,7 @@ def test_paid_today_posts_card_in_clinic_space(db, chat, secrets_fake):
     msg = chat.created[0]
     assert msg["webhook_url"] == DALLAS_URL  # the clinic's space, not the images space
     assert msg["thread_key"] == f"onsite-payment-{APPT}"
-    header = msg["cards_v2"][0]["card"]["header"]
-    assert header == {"title": "Payment Received", "subtitle": "Patient paid at the clinic"}
+    assert list(msg["cards_v2"][0]["card"]) == ["sections"]  # no header
     text = card_text(msg)
     assert "<b>Patient:</b> Test_notify_1 TEST" in text
     assert '<b>Paid at:</b> <font color="#0f9d58">' in text
@@ -239,7 +238,7 @@ def test_card_shows_only_patient_and_green_paid_at():
     row = {"appointment_id": APPT, "first_name": "Ann", "last_name": "<Lee>", "tz": "America/Chicago"}
     msg = {"cards_v2": cards.payment_received_card(row=row, paid_detected_at=formatting.parse_iso("2026-12-11T20:40:00+00:00"))}
     text = card_text(msg)
-    assert text.split("\n")[1:] == [  # after the section title: just these two rows
+    assert text.split("\n") == [  # just these two rows, no section title
         "<b>Patient:</b> Ann &lt;Lee&gt;",  # escaped
         '<b>Paid at:</b> <font color="#0f9d58">12/11/2026 2:40 PM</font>',  # clinic time zone, green
     ]
